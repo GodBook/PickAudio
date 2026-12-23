@@ -2,7 +2,9 @@ package com.pickaudio.playback
 
 import com.pickaudio.data.model.PlaybackMode
 import com.pickaudio.data.model.Track
+import com.pickaudio.data.model.ShuffleWeight
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
 
 internal fun shouldRestartOnPrevious(progressMs: Long): Boolean = progressMs > 3000L
 
@@ -16,10 +18,27 @@ data class QueueSnapshot(
 )
 
 /** Production queue policy. Track identity and queue occurrence identity are separate. */
-class PlaybackQueue(private val shuffle: (List<Long>) -> List<Long> = { it.shuffled() }) {
+class PlaybackQueue(private val drawTicket: (Long) -> Long = { Random.nextLong(it) }) {
+    private var aliases: Map<String, String>? = null
     private var items = emptyList<PlaybackQueueEntry>()
+        set(value) { field = value; aliases = null }
+
+    // A queue may contain both a library row before linking it to a provider and the same
+    // row with its new metadata. Treat both occurrences and the search result as one song.
+    private fun songKey(track: Track): String {
+        val known = aliases ?: buildMap {
+            for (entry in items) {
+                val key = ShuffleWeight.key(entry.track)
+                if (key != entry.track.id) put(entry.track.id, key)
+            }
+        }.also { aliases = it }
+        return known[track.id] ?: ShuffleWeight.key(track)
+    }
+
     private var currentId: Long? = null
-    private val pool = mutableListOf<Long>()
+    private var weights: Map<String, Int> = emptyMap()
+    // Only one future choice is committed. Peeking from a MediaSession must not advance the RNG.
+    private var pendingId: Long? = null
     private val history = mutableListOf<Long>()
     var revision = 0L
         private set
@@ -41,19 +60,20 @@ class PlaybackQueue(private val shuffle: (List<Long>) -> List<Long> = { it.shuff
         currentId = snapshot.currentEntryId?.takeIf { id -> items.any { it.id == id } }
         revision++
         val valid = items.map { it.id }.toSet()
-        pool.clear()
-        pool.addAll(snapshot.shufflePool.filter { it in valid && it != currentId }.distinct())
+        // Older versions stored an equal-weight shuffle round. Never replay a stale bag (or
+        // a cached ticket from before a weight edit). History remains valid across upgrades.
+        pendingId = null
         history.clear()
         history.addAll(snapshot.shuffleHistory.filter { it in valid }.takeLast(MAX_HISTORY))
         ids.updateAndGet { maxOf(it, items.maxOfOrNull { entry -> entry.id } ?: 0) }
     }
 
-    fun snapshot() = QueueSnapshot(items.toList(), currentId, pool.toList(), history.toList(), revision)
+    fun snapshot() = QueueSnapshot(items.toList(), currentId, listOfNotNull(pendingId), history.toList(), revision)
 
     fun select(index: Int): Track? {
         val entry = items.getOrNull(index) ?: return null
+        if (currentId != entry.id) pendingId = null
         currentId = entry.id
-        pool.remove(entry.id)
         return entry.track
     }
 
@@ -87,12 +107,14 @@ class PlaybackQueue(private val shuffle: (List<Long>) -> List<Long> = { it.shuff
         val index = currentIndex
         if (index < 0) select(insert(track))
         else {
+            if (ShuffleWeight.key(items[index].track) != ShuffleWeight.key(track)) pendingId = null
             items = items.toMutableList().apply { this[index] = this[index].copy(track = track) }
             revision++
         }
     }
     fun refreshTrack(track: Track) {
         if (items.any { it.track.id == track.id && it.track != track }) {
+            pendingId = null
             items = items.map { if (it.track.id == track.id) it.copy(track = track) else it }
             revision++
         }
@@ -102,6 +124,7 @@ class PlaybackQueue(private val shuffle: (List<Long>) -> List<Long> = { it.shuff
             ?.let { entry.copy(track = entry.track.copy(id = it)) } ?: entry }
         if (updated == items) return false
         items = updated
+        pendingId = null
         revision++
         return true
     }
@@ -125,45 +148,86 @@ class PlaybackQueue(private val shuffle: (List<Long>) -> List<Long> = { it.shuff
     fun clear() {
         items = emptyList()
         currentId = null
-        pool.clear()
+        pendingId = null
         history.clear()
         revision++
     }
 
+    fun setShuffleWeights(values: Map<String, Int>): Boolean {
+        if (weights == values) return false
+        weights = values.toMap()
+        pendingId = null
+        return true
+    }
+
     fun resetShuffle(clearHistory: Boolean = false) {
-        pool.clear()
-        pool.addAll(shuffle(items.map { it.id }.filter { it != currentId }))
+        pendingId = null
         if (clearHistory) history.clear()
     }
 
-    /** A complete permutation for Media3, whose timeline traversal must terminate with repeat off. */
+    private fun pendingIndex(): Int {
+        pendingId?.let { id -> items.indexOfFirst { it.id == id }.takeIf { it >= 0 }?.let { return it } }
+        val currentIndex = currentIndex
+        val currentKey = songKey(items[currentIndex].track)
+        val seen = hashSetOf(currentKey)
+        var total = 0L
+        val candidates = buildList {
+            for ((index, entry) in items.withIndex()) {
+                val key = songKey(entry.track)
+                if (!seen.add(key)) continue
+                total += (weights[key] ?: weights[entry.track.id])?.coerceIn(ShuffleWeight.MIN, ShuffleWeight.MAX) ?: ShuffleWeight.DEFAULT
+                add(index to total)
+            }
+        }
+        // With no distinct alternative, the only song may play again.
+        val next = if (candidates.isEmpty()) (currentIndex + 1) % items.size
+            else if (candidates.size == 1) candidates.first().first
+            else {
+                val ticket = drawTicket(total)
+                require(ticket in 0 until total)
+                candidates.first { (_, upper) -> ticket < upper }.first
+            }
+        pendingId = items[next].id
+        return next
+    }
+
+    /** A finite Media3 permutation, with the current weighted choice immediately after current. */
     fun shuffleTimelineOrder(): List<Int> {
-        if (currentIndex < 0) return items.indices.toList()
-        if (pool.isEmpty() && items.size > 1) resetShuffle()
-        val indices = items.mapIndexed { index, entry -> entry.id to index }.toMap()
-        val upcoming = pool.filter { it in indices && it != currentId }.distinct()
-        val upcomingIds = upcoming.toSet()
-        // Keep the most recent occurrence of each previously played entry, including across rounds.
-        val played = history.asReversed().distinct().asReversed()
-            .filter { it in indices && it != currentId && it !in upcomingIds }
-        val playedIds = played.toSet()
-        val other = items.map { it.id }
-            .filter { it != currentId && it !in upcomingIds && it !in playedIds }
-        return (other + played + listOfNotNull(currentId) + upcoming).map { indices.getValue(it) }
+        val index = currentIndex
+        if (index < 0 || items.size < 2) return items.indices.toList()
+        val next = pendingIndex()
+        val previous = peekPrevious(PlaybackMode.SHUFFLE)?.takeIf { it != index && it != next }
+        return buildList {
+            addAll(items.indices.filter { it != previous && it != index && it != next })
+            previous?.let { add(it) }
+            add(index)
+            add(next)
+        }
     }
 
     fun peekNext(mode: PlaybackMode): Int? {
         if (items.isEmpty()) return null
         if (currentIndex < 0) return 0
-        if (mode != PlaybackMode.SHUFFLE || items.size == 1) return (currentIndex + 1) % items.size
-        if (pool.isEmpty()) resetShuffle()
-        return items.indexOfFirst { it.id == pool.first() }
+        return if (mode == PlaybackMode.SHUFFLE) pendingIndex() else (currentIndex + 1) % items.size
+    }
+
+    private fun previousHistoryIndex(): Int {
+        if (history.isEmpty()) return -1
+        val key = current?.let { songKey(it.track) }
+        val previousIds = items.asSequence().filter { songKey(it.track) != key }.map { it.id }.toHashSet()
+        return history.indexOfLast { it in previousIds }
     }
 
     fun peekPrevious(mode: PlaybackMode): Int? {
         if (items.isEmpty()) return null
-        if (mode == PlaybackMode.SHUFFLE && history.isNotEmpty()) return items.indexOfFirst { it.id == history.last() }
-        return if (currentIndex > 0) currentIndex - 1 else items.lastIndex
+        val index = currentIndex
+        val fallback = if (index > 0) index - 1 else items.lastIndex
+        if (mode != PlaybackMode.SHUFFLE) return fallback
+        val historical = previousHistoryIndex()
+        if (historical >= 0) return items.indexOfFirst { it.id == history[historical] }
+        val key = current?.let { songKey(it.track) }
+        return (0 until items.size).asSequence().map { (fallback - it + items.size) % items.size }
+            .firstOrNull { songKey(items[it].track) != key } ?: fallback
     }
 
     fun next(mode: PlaybackMode, naturalEnd: Boolean = false): Int? {
@@ -173,13 +237,7 @@ class PlaybackQueue(private val shuffle: (List<Long>) -> List<Long> = { it.shuff
             index < 0 -> 0
             naturalEnd && mode == PlaybackMode.SINGLE_LOOP -> index
             naturalEnd && mode == PlaybackMode.SEQUENTIAL && index == items.lastIndex -> return null
-            mode == PlaybackMode.SHUFFLE -> {
-                if (items.size == 1) index else {
-                    if (pool.isEmpty()) resetShuffle()
-                    val id = pool.removeAt(0)
-                    items.indexOfFirst { it.id == id }
-                }
-            }
+            mode == PlaybackMode.SHUFFLE -> pendingIndex()
             else -> (index + 1) % items.size
         }
         if (mode == PlaybackMode.SHUFFLE && currentId != null && next != index) {
@@ -192,10 +250,11 @@ class PlaybackQueue(private val shuffle: (List<Long>) -> List<Long> = { it.shuff
 
     fun previous(mode: PlaybackMode): Int? {
         if (items.isEmpty()) return null
-        val index = if (mode == PlaybackMode.SHUFFLE && history.isNotEmpty()) {
-            val id = history.removeAt(history.lastIndex)
-            items.indexOfFirst { it.id == id }
-        } else (currentIndex - 1).let { if (it >= 0) it else items.lastIndex }
+        val index = peekPrevious(mode) ?: return null
+        if (mode == PlaybackMode.SHUFFLE) {
+            val historical = previousHistoryIndex()
+            if (historical >= 0) history.subList(historical, history.size).clear() else history.clear()
+        }
         select(index)
         return index
     }

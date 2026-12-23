@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shuffle_weight_title">随机播放权重</string>
+    <string name="shuffle_weight_field">歌曲权重</string>
+    <string name="shuffle_weight_help">仅用于随机播放。权重越高，越容易被选中；有多首歌时，不会连续播放同一首。</string>
+    <string name="shuffle_weight_range">请输入 %1$d 至 %2$d 的整数</string>
+    <string name="shuffle_weight_reset">恢复默认（%1$d）</string>
+    <string name="shuffle_weight_save">保存</string>
+    <string name="shuffle_weight_read_error">无法读取权重，请重试。</string>
+    <string name="shuffle_weight_save_error">无法保存权重，请重试。</string>
+</resources>

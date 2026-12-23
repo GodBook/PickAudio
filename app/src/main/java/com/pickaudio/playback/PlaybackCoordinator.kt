@@ -83,6 +83,8 @@ class PlaybackCoordinator(
     private val _restored = MutableStateFlow(false)
     val restored = _restored.asStateFlow()
     private val queueModel = PlaybackQueue()
+    private val _shuffleWeightsRevision = MutableStateFlow(0L)
+    internal val shuffleWeightsRevision = _shuffleWeightsRevision.asStateFlow()
     private data class WriteRequest(val queue: QueueSnapshot, val position: Long, val mode: PlaybackMode,
         val completion: CompletableDeferred<Unit>? = null)
     private val writes = Channel<Unit>(Channel.CONFLATED)
@@ -266,6 +268,11 @@ class PlaybackCoordinator(
 
     init {
         startSnapshotWriter()
+        scope.launch {
+            userPreferences.shuffleWeights.collect { weights ->
+                if (queueModel.setShuffleWeights(weights)) _shuffleWeightsRevision.value++
+            }
+        }
         restoreSnapshot()
     }
 

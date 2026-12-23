@@ -66,6 +66,7 @@ fun PlayerScreen(
     var showQueue by remember { mutableStateOf(false) }
     var showTimer by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
+    var weightTrack by remember { mutableStateOf<Track?>(null) }
     var showQuality by remember { mutableStateOf(false) }
     var showLyricOptions by remember { mutableStateOf(false) }
     var playlistTracks by remember { mutableStateOf<List<Track>?>(null) }
@@ -121,6 +122,8 @@ fun PlayerScreen(
                 Box {
                     IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, stringResource(com.pickaudio.R.string.ui_playerscreen_020)) }
                     DropdownMenu(menu, { menu = false }) {
+                        DropdownMenuItem(text = { Text(stringResource(com.pickaudio.R.string.shuffle_weight_title)) },
+                            onClick = { menu = false; weightTrack = song })
                         DropdownMenuItem(enabled = !inLibrary, text = { Text(if (inLibrary) "已在曲库" else "加入曲库") },
                             onClick = { menu = false; addToLibrary(song) })
                         DropdownMenuItem(text = { Text(stringResource(com.pickaudio.R.string.action_add_playlist)) }, onClick = { menu = false; playlistTracks = listOf(song) })
@@ -229,6 +232,7 @@ fun PlayerScreen(
     if (candidates.isNotEmpty()) VersionChoiceDialog(song, candidates, coordinator::confirmVersion, coordinator::dismissVersionCandidates, state.message)
     if (showQueue) QueueBottomSheet(queue, index, coordinator::playQueueItemFromUi, coordinator::removeQueueItem, onClearQueue,
         { showQueue = false }, coordinator::moveQueueItem, coordinator::undoClearQueue, remember(queueEntries) { queueEntries.map { it.id } }, coordinator::reorderQueue)
+    weightTrack?.let { target -> ShuffleWeightDialog(target) { weightTrack = null } }
     if (showTimer) SleepTimerDialog(sleep, coordinator.stopAfterCurrentTrack, coordinator::setSleepTimer, { coordinator.cancelSleepTimer(); coordinator.stopAfterCurrentTrack = true }, coordinator::cancelSleepTimer, { showTimer = false })
     if (showQuality) PlaybackQualityDialog(song, app.sourceManager, state.requestedQuality ?: defaultQuality.value,
         state.actualQuality, { showQuality = false }) { quality, saveDefault ->

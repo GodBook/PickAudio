@@ -7,16 +7,16 @@ import org.junit.Test
 
 class PlaybackQueueTest {
     private fun track(id: String) = Track(id, id, "", "", 120000)
-    @Test fun batchInsertBuildsShuffleOnceAndKeepsOccurrenceIdentity() {
+    @Test fun batchInsertDoesNotDrawUntilNeededAndKeepsOccurrenceIdentity() {
         var shuffles = 0
-        val queue = PlaybackQueue { shuffles++; it }
+        val queue = PlaybackQueue { shuffles++; 0L }
         queue.replace(listOf(track("A"), track("B")))
         queue.select(1)
         val current = queue.current!!.id
         val revision = queue.revision
         shuffles = 0
         queue.insertAll(List(1000) { track("A") })
-        assertEquals(1, shuffles)
+        assertEquals(0, shuffles)
         assertEquals(revision + 1, queue.revision)
         assertEquals(current, queue.current!!.id)
         assertEquals(1002, queue.entries.map { it.id }.distinct().size)
@@ -26,7 +26,7 @@ class PlaybackQueueTest {
         assertEquals(snapshot, queue.snapshot())
     }
     @Test fun reorderedQueueRejectsConcurrentChangesAndRetainsCurrentIdentity() {
-        val queue = PlaybackQueue { it }
+        val queue = PlaybackQueue { 0L }
         queue.replace(List(10000) { track("T${it % 100}") }, 4000)
         val before = queue.entries.map { it.id }
         val current = queue.current!!.id
@@ -76,16 +76,16 @@ class PlaybackQueueTest {
         assertNull(queue.current)
     }
 
-    @Test fun shuffleDoesNotRepeatOccurrencesWithinRoundAndRestoresHistory() {
-        val queue = PlaybackQueue { it }
+    @Test fun shuffleAvoidsImmediateRepeatsAndRestoresHistory() {
+        val queue = PlaybackQueue { 0L }
         queue.replace(List(5) { track("T$it") })
         val visited = mutableListOf(queue.current!!.id)
         repeat(4) {
             queue.next(PlaybackMode.SHUFFLE)
             visited.add(queue.current!!.id)
         }
-        assertEquals(5, visited.distinct().size)
-        val restored = PlaybackQueue { it }
+        assertTrue(visited.zipWithNext().all { (a, b) -> a != b })
+        val restored = PlaybackQueue { 0L }
         restored.restore(queue.snapshot())
         restored.previous(PlaybackMode.SHUFFLE)
         assertEquals(visited[3], restored.current!!.id)
@@ -104,7 +104,7 @@ class PlaybackQueueTest {
     }
 
     @Test fun shuffleTimelineIsACompletePermutationAcrossRoundsAndDuplicateTracks() {
-        val queue = PlaybackQueue { it }
+        val queue = PlaybackQueue { 0L }
         queue.replace(listOf(track("A"), track("B"), track("A"), track("C")), 3)
         repeat(30) {
             val order = queue.shuffleTimelineOrder()
@@ -118,25 +118,29 @@ class PlaybackQueueTest {
         }
     }
 
-    @Test fun selectingAnUpcomingSongRemovesItFromTheShufflePool() {
-        val queue = PlaybackQueue { it }
+    @Test fun manualSelectionRedrawsFromTheNewCurrentSong() {
+        val queue = PlaybackQueue { 0L }
         queue.replace(listOf(track("A"), track("B"), track("C")))
         assertEquals(1, queue.peekNext(PlaybackMode.SHUFFLE))
         queue.select(1)
-        assertEquals(2, queue.peekNext(PlaybackMode.SHUFFLE))
+        assertEquals(0, queue.peekNext(PlaybackMode.SHUFFLE))
         assertEquals(listOf(0, 1, 2), queue.shuffleTimelineOrder().sorted())
     }
 
     @Test fun shuffleTimelineSurvivesHistoryEditsAndRestore() {
-        val queue = PlaybackQueue { it }
+        val queue = PlaybackQueue { 0L }
         queue.replace(List(5) { track("T$it") })
         repeat(3) { queue.next(PlaybackMode.SHUFFLE) }
         queue.previous(PlaybackMode.SHUFFLE)
         var order = queue.shuffleTimelineOrder()
-        assertEquals(queue.peekPrevious(PlaybackMode.SHUFFLE), order[order.indexOf(queue.currentIndex) - 1])
+        // A fresh weighted draw may also be the song just played; a finite Media3
+        // permutation represents it on the next side, while Previous follows real history.
+        if (queue.peekPrevious(PlaybackMode.SHUFFLE) != queue.peekNext(PlaybackMode.SHUFFLE)) {
+            assertEquals(queue.peekPrevious(PlaybackMode.SHUFFLE), order[order.indexOf(queue.currentIndex) - 1])
+        }
         queue.move(4, 0)
         queue.remove(1)
-        val restored = PlaybackQueue { it }
+        val restored = PlaybackQueue { 0L }
         restored.restore(queue.snapshot())
         order = restored.shuffleTimelineOrder()
         assertEquals(restored.entries.indices.toList(), order.sorted())
@@ -144,11 +148,11 @@ class PlaybackQueueTest {
     }
 
     @Test fun emptyAndSingleSongShuffleTimelinesRemainValid() {
-        val queue = PlaybackQueue { it }
+        val queue = PlaybackQueue { 0L }
         assertTrue(queue.shuffleTimelineOrder().isEmpty())
         queue.replace(listOf(track("A")))
         assertEquals(listOf(0), queue.shuffleTimelineOrder())
-        val restored = PlaybackQueue { it }
+        val restored = PlaybackQueue { 0L }
         restored.restore(queue.snapshot().copy(shufflePool = emptyList(), shuffleHistory = listOf(queue.current!!.id)))
         assertEquals(listOf(0), restored.shuffleTimelineOrder())
     }

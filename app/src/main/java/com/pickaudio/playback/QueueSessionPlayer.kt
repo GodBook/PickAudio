@@ -25,25 +25,28 @@ class QueueSessionPlayer(private val coordinator: PlaybackCoordinator,
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val listeners = IdentityHashMap<Player.Listener, Player.Listener>()
     private data class State(val entries: List<PlaybackQueueEntry>, val index: Int,
-        val mode: PlaybackMode, val phase: PlaybackPhase, val requested: Boolean)
+        val mode: PlaybackMode, val phase: PlaybackPhase, val requested: Boolean, val weightsRevision: Long = 0)
     private var previous: State? = null
     private var cachedTimeline: Timeline? = null
     private var timelineEntries: List<PlaybackQueueEntry>? = null
     private var timelineIndex = -1
     private var timelineDuration = -1L
     private var timelineMode: PlaybackMode? = null
+    private var timelineWeightsRevision = -1L
 
     init {
         scope.launch {
             combine(coordinator.queueEntries, coordinator.currentIndex, coordinator.playbackMode,
                 coordinator.uiState, coordinator.playRequested) { entries, index, mode, state, requested ->
                 State(entries, index, mode, state.phase, requested)
+            }.combine(coordinator.shuffleWeightsRevision) { state, revision ->
+                state.copy(weightsRevision = revision)
             }.distinctUntilChanged().collect { state ->
                 val old = previous
                 previous = state
                 val flags = FlagSet.Builder()
                 val timelineChanged = old?.entries != state.entries || old?.mode != state.mode ||
-                    (state.mode == PlaybackMode.SHUFFLE && old.index != state.index)
+                    (state.mode == PlaybackMode.SHUFFLE && (old.index != state.index || old.weightsRevision != state.weightsRevision))
                 if (timelineChanged) flags.add(Player.EVENT_TIMELINE_CHANGED)
                 if (old?.index != state.index || old.entries.getOrNull(old.index)?.id != state.entries.getOrNull(state.index)?.id) {
                     flags.add(Player.EVENT_MEDIA_ITEM_TRANSITION).add(Player.EVENT_MEDIA_METADATA_CHANGED)
@@ -185,8 +188,10 @@ class QueueSessionPlayer(private val coordinator: PlaybackCoordinator,
         val duration = coordinator.durationMs.value
         val mode = coordinator.playbackMode.value
         if (cachedTimeline == null || timelineEntries !== entries || timelineIndex != index ||
-            timelineDuration != duration || timelineMode != mode) {
+            timelineDuration != duration || timelineMode != mode ||
+            (mode == PlaybackMode.SHUFFLE && timelineWeightsRevision != coordinator.shuffleWeightsRevision.value)) {
             cachedTimeline = QueueTimeline(coordinator)
+            timelineWeightsRevision = coordinator.shuffleWeightsRevision.value
             timelineEntries = entries; timelineIndex = index; timelineDuration = duration; timelineMode = mode
         }
         return checkNotNull(cachedTimeline)

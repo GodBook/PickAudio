@@ -9,7 +9,7 @@ import org.junit.Test
 
 /** Exercises the policy used by both app controls and the media session. */
 class PlaybackModeLogicTest {
-    private fun queue(size: Int = 3) = PlaybackQueue { it }.apply {
+    private fun queue(size: Int = 3) = PlaybackQueue { 0L }.apply {
         replace((0 until size).map { Track("track$it", "歌曲$it", "", "", 10000) })
     }
     @Test fun testSequentialModeTransition() {
@@ -37,11 +37,11 @@ class PlaybackModeLogicTest {
         q.select(2)
         assertEquals(1, q.previous(PlaybackMode.SEQUENTIAL))
     }
-    @Test fun testShuffleRoundWithoutRepeatingAndHistoryBack() {
+    @Test fun testShuffleNoImmediateRepeatAndHistoryBack() {
         val q = queue(5)
         val played = mutableListOf(q.current!!.id)
         repeat(4) { q.next(PlaybackMode.SHUFFLE); played.add(q.current!!.id) }
-        assertEquals(5, played.distinct().size)
+        assertTrue(played.zipWithNext().all { (a, b) -> a != b })
         q.previous(PlaybackMode.SHUFFLE)
         assertEquals(played[3], q.current!!.id)
         q.previous(PlaybackMode.SHUFFLE)

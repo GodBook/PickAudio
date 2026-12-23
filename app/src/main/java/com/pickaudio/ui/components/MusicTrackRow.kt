@@ -13,6 +13,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,6 +40,8 @@ fun MusicTrackRow(
     actions: List<TrackMenuAction> = emptyList(), trailing: (@Composable () -> Unit)? = null,
     onAddToLibrary: (() -> Unit)? = null
 ) {
+    var editWeight by rememberSaveable(track.id) { mutableStateOf(false) }
+    if (editWeight) ShuffleWeightDialog(track) { editWeight = false }
     var menu by remember(track.id) { mutableStateOf(false) }
     val rowState = stringResource(if (selecting) {
         if (selected) com.pickaudio.R.string.selection_selected else com.pickaudio.R.string.selection_unselected
@@ -81,9 +84,11 @@ fun MusicTrackRow(
                         tint = if (track.isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 trailing?.invoke()
-                if (actions.isNotEmpty()) Box {
+                Box {
                     IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, contentDescription = "${track.title}的更多操作") }
                     DropdownMenu(menu, { menu = false }) {
+                        DropdownMenuItem(text = { Text(stringResource(com.pickaudio.R.string.shuffle_weight_title)) },
+                            onClick = { menu = false; editWeight = true })
                         actions.forEach { action -> DropdownMenuItem(enabled = action.enabled,
                             text = { Text(action.label, color = if (action.destructive) MaterialTheme.colorScheme.error else if (action.enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant) },
                             onClick = { menu = false; action.onClick() }) }

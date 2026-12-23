@@ -8,6 +8,8 @@ import com.google.gson.reflect.TypeToken
 import com.pickaudio.data.model.Quality
 import com.pickaudio.data.model.ThemeMode
 import com.pickaudio.data.model.ThemeColor
+import com.pickaudio.data.model.Track
+import com.pickaudio.data.model.ShuffleWeight
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
@@ -32,6 +34,30 @@ class UserPreferences(private val context: Context) {
         val KEY_LYRIC_TRANSLATION = booleanPreferencesKey("lyric_translation")
         val KEY_AUDIO_CACHE_MB = intPreferencesKey("audio_cache_mb")
         private val KEY_RESTORE_SESSION = stringPreferencesKey("last_restore_session")
+    }
+
+    private fun weightKey(track: Track) = intPreferencesKey("shuffleWeight:" + ShuffleWeight.key(track))
+
+    val shuffleWeights: Flow<Map<String, Int>> = observe { prefs ->
+        buildMap {
+            for ((key, raw) in prefs.asMap()) {
+                if (raw is Int && raw in ShuffleWeight.MIN..ShuffleWeight.MAX && key.name.startsWith("shuffleWeight:")) {
+                    put(key.name.removePrefix("shuffleWeight:"), raw)
+                }
+            }
+        }
+    }
+
+    fun observeShuffleWeight(track: Track): Flow<Int> = observe { prefs ->
+        prefs[weightKey(track)]?.takeIf { it in ShuffleWeight.MIN..ShuffleWeight.MAX } ?: ShuffleWeight.DEFAULT
+    }
+
+    suspend fun setShuffleWeight(track: Track, weight: Int) {
+        require(weight in ShuffleWeight.MIN..ShuffleWeight.MAX)
+        context.dataStore.edit { prefs ->
+            val key = weightKey(track)
+            if (weight == ShuffleWeight.DEFAULT) prefs.remove(key) else prefs[key] = weight
+        }
     }
 
     val themeMode: Flow<ThemeMode> = observe { prefs ->
