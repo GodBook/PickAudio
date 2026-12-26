@@ -19,22 +19,41 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.IOException
 
-/** One durable generation keeps rejected QQ bytes unreachable even after process recreation. */
+import java.security.MessageDigest
+
+/** Durable per-key generations keep rejected bytes unreachable without evicting unrelated cached songs. */
 internal class QqAudioCacheRevision(private val preferences: SharedPreferences) {
-    companion object { private val lock = Any() }
+    companion object {
+        private val lock = Any()
+        private const val MAX_ENTRIES = 256
+    }
+
+    private fun prefKey(baseKey: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(baseKey.toByteArray(Charsets.UTF_8))
+        return "rev_" + digest.joinToString("") { "%02x".format(it) }.take(24)
+    }
 
     fun key(baseKey: String): String = synchronized(lock) {
-        "$baseKey:retry${preferences.getLong("revision", 0)}"
+        "$baseKey:retry${preferences.getLong(prefKey(baseKey), 0)}"
     }
 
     fun reject(key: String) = synchronized(lock) {
-        require(key.startsWith("audio-v3:")) { "Only QQ cache keys can be rejected" }
+        require(key.startsWith("audio-v3:")) { "Only audio-v3 cache keys can be rejected" }
+        val baseKey = key.substringBeforeLast(":retry")
         val rejected = key.substringAfterLast(":retry", "0").toLongOrNull()
-            ?: error("Invalid QQ cache revision")
-        val current = preferences.getLong("revision", 0)
+            ?: error("Invalid audio cache revision")
+        val slot = prefKey(baseKey)
+        val current = preferences.getLong(slot, 0)
         // A delayed callback from an older stream must not rotate the current generation again.
-        if (current <= rejected && !preferences.edit().putLong("revision", Math.addExact(rejected, 1)).commit())
-            throw IOException("无法保存音频缓存失效状态，请重试")
+        if (current <= rejected) {
+            val editor = preferences.edit()
+            if (preferences.all.size >= MAX_ENTRIES && !preferences.contains(slot)) {
+                preferences.all.keys.firstOrNull { it != slot }?.let { editor.remove(it) }
+            }
+            if (!editor.putLong(slot, Math.addExact(rejected, 1)).commit()) {
+                throw IOException("无法保存音频缓存失效状态，请重试")
+            }
+        }
     }
 }
 
@@ -106,14 +125,19 @@ object AudioCacheManager {
         }
         val defaultDataSourceFactory = DefaultDataSource.Factory(context, validatedHttp)
 
-        val cachedFactory = CacheDataSource.Factory()
-            .setCache(getCache(context))
-            .setUpstreamDataSourceFactory(defaultDataSourceFactory)
-            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-            .setEventListener(object : CacheDataSource.EventListener {
-                override fun onCachedBytesRead(cacheSizeBytes: Long, cachedBytesRead: Long) { PlaybackDiagnostics.cached(cachedBytesRead) }
-                override fun onCacheIgnored(reason: Int) = Unit
-            })
+        val cachedFactoryRef = java.util.concurrent.atomic.AtomicReference<CacheDataSource.Factory?>(null)
+        fun resolveCachedFactory(): CacheDataSource.Factory {
+            cachedFactoryRef.get()?.let { return it }
+            val created = CacheDataSource.Factory()
+                .setCache(getCache(context))
+                .setUpstreamDataSourceFactory(defaultDataSourceFactory)
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                .setEventListener(object : CacheDataSource.EventListener {
+                    override fun onCachedBytesRead(cacheSizeBytes: Long, cachedBytesRead: Long) { PlaybackDiagnostics.cached(cachedBytesRead) }
+                    override fun onCacheIgnored(reason: Int) = Unit
+                })
+            return if (cachedFactoryRef.compareAndSet(null, created)) created else cachedFactoryRef.get()!!
+        }
         return DataSource.Factory {
             object : DataSource {
                 private var delegate: DataSource? = null
@@ -123,7 +147,8 @@ object AudioCacheManager {
                     check(delegate == null)
                     remote = dataSpec.uri.scheme in listOf("http", "https")
                     // Local files already occupy storage; do not copy them into the network cache.
-                    val source = if (remote) cachedFactory.createDataSource() else defaultDataSourceFactory.createDataSource()
+                    // Lazily open SimpleCache here (ExoPlayer's loader thread) instead of Main thread.
+                    val source = if (remote) resolveCachedFactory().createDataSource() else defaultDataSourceFactory.createDataSource()
                     delegate = source
                     listeners.forEach(source::addTransferListener)
                     return source.open(dataSpec)

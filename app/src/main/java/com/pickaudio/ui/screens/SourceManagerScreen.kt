@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -52,7 +53,9 @@ fun SourceManagerScreen(sourceManager: LxSourceManager, onBack: () -> Unit, modi
         }
     }
     Scaffold(topBar = {
-        TopAppBar(title = { Text(stringResource(com.pickaudio.R.string.ui_settingsscreen_004)) }, navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(com.pickaudio.R.string.action_back)) } })
+        TopAppBar(title = { Text(stringResource(com.pickaudio.R.string.ui_settingsscreen_004)) },
+            colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+            navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(com.pickaudio.R.string.action_back)) } })
     }, modifier = modifier.fillMaxSize()) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             item {
@@ -137,7 +140,10 @@ fun PlatformSelectorRow(platformName: String, sources: List<SourceScriptEntity>,
     Column(Modifier.fillMaxWidth()) {
         Text(platformName, style = MaterialTheme.typography.titleSmall)
         Box(Modifier.fillMaxWidth()) {
-            FilledTonalButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) { Text(sources.find { it.id == selectedSourceId }?.name ?: "未配置 · 点击选择") }
+            FilledTonalButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) {
+                Text(sources.find { it.id == selectedSourceId }?.name ?: "未配置 · 点击选择", modifier = Modifier.weight(1f))
+                Icon(Icons.Default.ArrowDropDown, null, modifier = Modifier.size(18.dp))
+            }
             DropdownMenu(expanded, { expanded = false }) {
                 DropdownMenuItem(text = { Text(stringResource(com.pickaudio.R.string.ui_sourcemanagerscreen_018)) }, onClick = { onSelect(null); expanded = false })
                 sources.forEach { source -> DropdownMenuItem(text = { Text(source.name) }, onClick = { onSelect(source.id); expanded = false }) }

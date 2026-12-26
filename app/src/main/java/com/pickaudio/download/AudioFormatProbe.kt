@@ -40,7 +40,23 @@ object AudioFormatProbe {
             return DetectedAudioFormat("ogg", "audio/ogg", codec?.let { false }, codec = codec)
         }
         if (magic(4, "ftyp")) return DetectedAudioFormat("m4a", "audio/mp4", null)
-        if (magic(0, "ID3")) return DetectedAudioFormat("mp3", "audio/mpeg", false, codec = "MP3")
+        if (magic(0, "ID3")) {
+            if (bytes.size >= 10 &&
+                (bytes[3].toInt() and 0xFF) < 0xFF &&
+                (6..9).all { (bytes[it].toInt() and 0x80) == 0 }
+            ) {
+                val tagSize = ((bytes[6].toInt() and 0x7F) shl 21) or
+                    ((bytes[7].toInt() and 0x7F) shl 14) or
+                    ((bytes[8].toInt() and 0x7F) shl 7) or
+                    (bytes[9].toInt() and 0x7F)
+                val footerSize = if ((bytes[5].toInt() and 0x10) != 0) 10 else 0
+                val payloadOffset = 10 + tagSize + footerSize
+                if (payloadOffset in 10 until bytes.size) {
+                    detect(bytes.copyOfRange(payloadOffset, bytes.size))?.let { return it }
+                }
+            }
+            return DetectedAudioFormat("mp3", "audio/mpeg", false, codec = "MP3")
+        }
         if (bytes.size >= 4 && (bytes[0].toInt() and 255) == 255 && (bytes[1].toInt() and 224) == 224) {
             val second = bytes[1].toInt() and 255
             if ((second and 246) == 240) return DetectedAudioFormat("aac", "audio/aac", false, codec = "AAC")

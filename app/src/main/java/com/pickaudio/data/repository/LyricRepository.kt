@@ -9,13 +9,23 @@ import com.pickaudio.data.model.Track
 import com.pickaudio.online.*
 import kotlinx.coroutines.*
 
-data class LyricPayload(val original: String, val translation: String? = null)
+data class LyricPayload(
+    val original: String,
+    val translation: String? = null,
+    val romaji: String? = null,
+    val wordSynced: String? = null
+)
+
 data class LoadedLyrics(val lines: List<LyricLine>, val offsetMs: Long, val local: Boolean, val warning: String? = null)
 
-class LyricRepository(private val context: Context, private val database: PickAudioDatabase,
+class LyricRepository(
+    private val context: Context,
+    private val database: PickAudioDatabase,
     private val fetch: suspend (String, String) -> Pair<String, String?> = { platform, songId ->
         if (platform == "wy") NetEaseSearchAdapter.getLyric(songId) else QqMusicSearchAdapter.getLyric(songId)
-    }) {
+    },
+    private val fetchRich: (suspend (String, String) -> NetEaseSearchAdapter.RichLyricResult)? = null
+) {
     private val dao = database.lyricDao()
     private val gson = Gson()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, error ->
@@ -25,7 +35,7 @@ class LyricRepository(private val context: Context, private val database: PickAu
 
     private fun parse(content: String): List<LyricLine> = if (content.trimStart().startsWith("{")) {
         val payload = gson.fromJson(content, LyricPayload::class.java)
-        LyricParser.parse(payload.original, payload.translation)
+        LyricParser.parse(payload.original, payload.translation, payload.romaji, payload.wordSynced)
     } else LyricParser.parse(content)
 
     suspend fun load(track: Track, refresh: Boolean = false): LoadedLyrics = withContext(Dispatchers.IO) {
@@ -34,9 +44,24 @@ class LyricRepository(private val context: Context, private val database: PickAu
             return@withContext LoadedLyrics(parse(cached.content), cached.offsetMs, cached.sourceType != "CACHED_ONLINE")
         val platform = track.platform
         val songId = track.platformSongId
-        if (platform == null || songId == null) return@withContext LoadedLyrics(emptyList(), cached?.offsetMs ?: 0, true)
-        val result = try {
-            fetch(platform, songId)
+        if (platform == null || songId == null) {
+            if (!track.localUri.isNullOrBlank()) {
+                val embedded = EmbeddedLyricExtractor.extract(context, Uri.parse(track.localUri))
+                if (!embedded.isNullOrBlank()) {
+                    val lines = LyricParser.parse(embedded)
+                    if (lines.isNotEmpty()) {
+                        return@withContext LoadedLyrics(lines, cached?.offsetMs ?: 0, true)
+                    }
+                }
+            }
+            return@withContext LoadedLyrics(emptyList(), cached?.offsetMs ?: 0, true)
+        }
+        val result: NetEaseSearchAdapter.RichLyricResult = try {
+            when {
+                fetchRich != null -> fetchRich.invoke(platform, songId)
+                platform == "wy" -> NetEaseSearchAdapter.getRichLyric(songId)
+                else -> fetch(platform, songId).let { NetEaseSearchAdapter.RichLyricResult(it.first, it.second) }
+            }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             if (cached != null) return@withContext LoadedLyrics(parse(cached.content), cached.offsetMs, false,
@@ -44,10 +69,13 @@ class LyricRepository(private val context: Context, private val database: PickAu
             throw e
         }
         currentCoroutineContext().ensureActive()
-        val lines = LyricParser.parse(result.first, result.second)
+        val lines = LyricParser.parse(result.lrc, result.translation, result.romaji, result.wordSynced)
         if (lines.isEmpty() && cached != null) return@withContext LoadedLyrics(parse(cached.content), cached.offsetMs, false,
             "此次未返回同步歌词，正在显示缓存")
-        if (lines.isNotEmpty()) dao.insertOrUpdate(LyricRecordEntity(track.id, "CACHED_ONLINE", gson.toJson(LyricPayload(result.first, result.second)), cached?.offsetMs ?: 0))
+        if (lines.isNotEmpty()) {
+            val payload = LyricPayload(result.lrc, result.translation, result.romaji, result.wordSynced)
+            dao.insertOrUpdate(LyricRecordEntity(track.id, "CACHED_ONLINE", gson.toJson(payload), cached?.offsetMs ?: 0))
+        }
         LoadedLyrics(lines, cached?.offsetMs ?: 0, false)
     }
 

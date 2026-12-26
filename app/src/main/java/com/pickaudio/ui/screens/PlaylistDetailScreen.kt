@@ -1,5 +1,7 @@
 package com.pickaudio.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.res.stringResource
 
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -21,6 +23,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.pickaudio.PickAudioApplication
 import com.pickaudio.data.model.*
+import com.pickaudio.data.repository.PlaylistImportExport
 import com.pickaudio.data.repository.PlaylistRepository
 import com.pickaudio.download.DownloadCoordinator
 import com.pickaudio.playback.PlaybackCoordinator
@@ -84,12 +87,36 @@ fun PlaylistDetailScreen(
             finally { reordering = false; savingOrder = false }
         }
     }
+    val exportM3u8Launcher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/x-mpegurl")) { uri ->
+        if (uri != null) scope.launch {
+            try {
+                val content = PlaylistImportExport.formatM3u8(storedTracks)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    app.contentResolver.openOutputStream(uri)?.use { it.write(content.toByteArray(Charsets.UTF_8)) }
+                        ?: error("无法写入导出文件")
+                }
+                snack.showSnackbar("已导出 ${storedTracks.size} 首歌曲到 M3U8")
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { snack.showSnackbar("导出失败：${e.message}") }
+        }
+    }
     Scaffold(topBar = {
         TopAppBar(title = { Text(playlists.find { it.id == playlistId }?.name ?: playlistName) },
+            colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(com.pickaudio.R.string.action_back)) } },
-            actions = { TextButton(onClick = { selecting = !selecting; selectedIds = emptySet() }) { Text(if (selecting) "完成" else "多选") } })
+            actions = {
+                TextButton(
+                    enabled = storedTracks.isNotEmpty(),
+                    onClick = {
+                        val safeName = (playlists.find { it.id == playlistId }?.name ?: playlistName)
+                            .replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "playlist" }
+                        exportM3u8Launcher.launch("$safeName.m3u8")
+                    }
+                ) { Text("导出") }
+                TextButton(onClick = { selecting = !selecting; selectedIds = emptySet() }) { Text(if (selecting) "完成" else "多选") }
+            })
     }, snackbarHost = { SnackbarHost(snack) }, modifier = modifier.fillMaxSize()) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding)) {
+        Column(Modifier.fillMaxSize().padding(padding).imePadding()) {
             MusicSearchField(query, { query = it }, stringResource(com.pickaudio.R.string.ui_playlistdetailscreen_001), modifier = Modifier.padding(20.dp))
             FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilledTonalButton(onClick = { playbackCoordinator.setPlaybackMode(PlaybackMode.SEQUENTIAL); playbackCoordinator.setQueueAndPlay(tracks) }, enabled = tracks.isNotEmpty()) { Text(stringResource(com.pickaudio.R.string.ui_libraryscreen_012)) }

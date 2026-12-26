@@ -95,4 +95,20 @@ class BuiltinQqMusicTest {
             assertEquals(4, server.requestCount)
         }
     }
+
+    @Test fun resolveDetailedCapturesStrongEtagAndFinalUrl() = runBlocking {
+        MockWebServer().use { server ->
+            val url = server.url("/M800etag.mp3").toString()
+            server.enqueue(MockResponse().setBody("""{"code":0,"data":{"songMID":"etagmid","url":"$url"}}"""))
+            server.enqueue(MockResponse().setResponseCode(206)
+                .setHeader("ETag", "\"strong-etag-123\"")
+                .setHeader("Content-Range", "bytes 0-4095/9075745")
+                .setBody("ID3\u0003\u0000\u0000audio-data"))
+            val detailed = BuiltinQqMusicAdapter(OkHttpClient(), server.url("/resolve").toString())
+                .resolveDetailed("etagmid", "320k", 226000)
+            assertEquals(url, detailed.url)
+            assertEquals(url, detailed.finalUrl)
+            assertEquals("\"strong-etag-123\"", detailed.etag)
+        }
+    }
 }

@@ -77,6 +77,9 @@ fun SettingsScreen(
     val savedLyricSize by userPreferences.lyricFontSize.collectAsStateWithLifecycle(initialValue = 18)
     var lyricSize by remember(savedLyricSize) { mutableIntStateOf(savedLyricSize) }
     val translation by userPreferences.showLyricTranslation.collectAsStateWithLifecycle(initialValue = true)
+    val showRomaji by userPreferences.showLyricRomaji.collectAsStateWithLifecycle(initialValue = true)
+    val embedDownloadTags by userPreferences.embedDownloadTags.collectAsStateWithLifecycle(initialValue = false)
+    val autoAddDownload by userPreferences.autoAddDownloadToLibrary.collectAsStateWithLifecycle(initialValue = false)
     val cacheMegabytes by userPreferences.audioCacheMegabytes.collectAsStateWithLifecycle(initialValue = 256)
     val updateStatus by appUpdateManager.status.collectAsStateWithLifecycle()
     val caches = remember { CacheRepository(app, app.database, app.downloadCoordinator) }
@@ -95,9 +98,13 @@ fun SettingsScreen(
     }
     val metrics by metricsFlow.collectAsStateWithLifecycle(initialValue = com.pickaudio.playback.PlaybackMetrics())
     val listState = rememberLazyListState()
+    val snack = remember { SnackbarHostState() }
     val pendingRestores by backupManager.pendingSessions.collectAsStateWithLifecycle(initialValue = emptyList())
     val recoveryStatus by backupManager.recoveryStatus.collectAsStateWithLifecycle()
-    LaunchedEffect(section) { listState.scrollToItem(0) }
+    LaunchedEffect(section) {
+        listState.scrollToItem(0)
+        if (section != SettingsSection.BACKUP) status = null
+    }
     fun back() { if (!busy && !cacheBusy) { if (section == null) onBack() else section = null } }
     BackHandler(enabled = !com.pickaudio.LocalPlayerOverlayVisible.current && (section != null || busy || cacheBusy)) { back() }
     fun refresh() { scope.launch { usage = caches.usage() } }
@@ -124,9 +131,9 @@ fun SettingsScreen(
     }
     val diagnosticsPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) scope.launch {
-            try { com.pickaudio.playback.DiagnosticReport.export(app, app.database, userPreferences, uri); status = "诊断文件已导出" }
+            try { com.pickaudio.playback.DiagnosticReport.export(app, app.database, userPreferences, uri); snack.showSnackbar("诊断文件已导出") }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { status = "导出诊断失败：${e.message}" }
+            catch (e: Exception) { snack.showSnackbar("导出诊断失败：${e.message}") }
         }
     }
     val relinkFile = rememberRelinkFileAction(app.libraryRepository, { id ->
@@ -137,7 +144,7 @@ fun SettingsScreen(
         TopAppBar(title = { Text(section?.title ?: stringResource(com.pickaudio.R.string.settings_title), fontWeight = FontWeight.SemiBold) },
             colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             navigationIcon = { IconButton(onClick = ::back, enabled = !busy && !cacheBusy) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(com.pickaudio.R.string.action_back)) } })
-    }, modifier = modifier.fillMaxSize()) { padding ->
+    }, snackbarHost = { SnackbarHost(snack) }, modifier = modifier.fillMaxSize()) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding).testTag("settings_list"), state = listState,
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (section == null) {
@@ -186,6 +193,8 @@ fun SettingsScreen(
                 QualitySetting("默认下载音质", downloadQuality) { scope.launch { userPreferences.setDefaultDownloadQuality(it) } }
                 Text(stringResource(com.pickaudio.R.string.ui_settingsscreen_003), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 SettingSwitch("仅 Wi-Fi 下载", "关闭后允许使用移动网络，新任务会遵循此设置。", wifiOnly) { scope.launch { userPreferences.setWifiOnlyDownload(it) } }
+                SettingSwitch("下载时写入标签、封面与歌词", "为 MP3 / FLAC 写入标题、歌手、专辑、封面与歌词；关闭时保留原始音频字节。", embedDownloadTags) { scope.launch { userPreferences.setEmbedDownloadTags(it) } }
+                SettingSwitch("下载完成后自动加入曲库", "开启后，已完成的下载歌曲会自动出现在音乐库中。", autoAddDownload) { scope.launch { userPreferences.setAutoAddDownloadToLibrary(it) } }
                 HorizontalDivider(Modifier.padding(vertical = 8.dp))
                 ListItem(headlineContent = { Text(stringResource(com.pickaudio.R.string.ui_settingsscreen_004)) }, supportingContent = { Text(stringResource(com.pickaudio.R.string.ui_settingsscreen_005)) },
                     trailingContent = { Icon(Icons.Default.ChevronRight, null) },
@@ -205,6 +214,7 @@ fun SettingsScreen(
                     }
                 }
                 SettingSwitch("显示歌词翻译", "有翻译时在原文下方显示。", translation) { scope.launch { userPreferences.setShowLyricTranslation(it) } }
+                SettingSwitch("显示罗马音", "有罗马音时在原文下方显示。", showRomaji) { scope.launch { userPreferences.setShowLyricRomaji(it) } }
             }
             SettingsSection.STORAGE -> item {
                 Text("${formatDownloadBytes(usage.audio + usage.covers)}", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
@@ -220,16 +230,16 @@ fun SettingsScreen(
                 CacheRow("播放音频缓存", formatDownloadBytes(usage.audio), cacheBusy, usage.audio > 0) {
                     scope.launch {
                         cacheBusy = true
-                        try { app.playbackCoordinator.clearPlaybackCache(); usage = caches.usage(); status = "音频缓存已清理" }
-                        catch (e: Exception) { status = "清理失败：${e.message}" }
+                        try { app.playbackCoordinator.clearPlaybackCache(); usage = caches.usage(); snack.showSnackbar("音频缓存已清理") }
+                        catch (e: Exception) { snack.showSnackbar("清理失败：${e.message}") }
                         finally { cacheBusy = false }
                     }
                 }
                 CacheRow("封面缓存", formatDownloadBytes(usage.covers), cacheBusy, usage.covers > 0) {
-                    scope.launch { cacheBusy = true; try { caches.clearCovers(); usage = caches.usage(); status = "封面缓存已清理" } finally { cacheBusy = false } }
+                    scope.launch { cacheBusy = true; try { caches.clearCovers(); usage = caches.usage(); snack.showSnackbar("封面缓存已清理") } finally { cacheBusy = false } }
                 }
                 CacheRow("下载临时文件", "${formatDownloadBytes(usage.partials)} · 可清理 ${formatDownloadBytes(usage.unusedPartials)}", cacheBusy, usage.unusedPartials > 0) {
-                    scope.launch { cacheBusy = true; try { caches.clearUnusedParts(); usage = caches.usage(); status = "无任务的临时文件已清理" } finally { cacheBusy = false } }
+                    scope.launch { cacheBusy = true; try { caches.clearUnusedParts(); usage = caches.usage(); snack.showSnackbar("无任务的临时文件已清理") } finally { cacheBusy = false } }
                 }
                 TextButton(onClick = ::refresh, enabled = !cacheBusy) { Text(stringResource(com.pickaudio.R.string.ui_settingsscreen_009)) }
                 Text(stringResource(com.pickaudio.R.string.ui_settingsscreen_007), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -350,7 +360,10 @@ private fun QualitySetting(title: String, selected: Quality, onSelect: (Quality)
     Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
         Text(title)
         Box {
-            TextButton(onClick = { expanded = true }) { Text(selected.label) }
+            TextButton(onClick = { expanded = true }) {
+                Text(selected.label)
+                Icon(Icons.Default.ArrowDropDown, null, modifier = Modifier.size(18.dp))
+            }
             DropdownMenu(expanded, { expanded = false }) {
                 Quality.entries.forEach { quality -> DropdownMenuItem(text = { Text(quality.label) }, onClick = { onSelect(quality); expanded = false }) }
             }

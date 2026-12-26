@@ -37,4 +37,13 @@ class StreamRecoveryTest {
         }
     }
 
+    @Test fun unspecifiedIoErrorsRecoverOnlyForTransientTransportCauses() {
+        assertTrue(isRecoverableStreamError(PlaybackException("eof", java.io.EOFException("cut"),
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED)))
+        assertTrue(isRecoverableStreamError(PlaybackException("reset", java.net.SocketException("reset"),
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED)))
+        assertFalse(isRecoverableStreamError(PlaybackException("other", IllegalStateException("nope"),
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED)))
+    }
+
 }

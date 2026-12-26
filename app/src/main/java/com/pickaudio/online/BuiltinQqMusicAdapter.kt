@@ -13,12 +13,17 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 
+internal data class VerifiedAudioUrl(val url: String, val finalUrl: String, val etag: String?)
+
 /** Resolve the requested QQ recording, and check that the CDN actually serves audio. */
 internal class BuiltinQqMusicAdapter(
     private val client: OkHttpClient,
     private val endpoint: String = "https://api.vkeys.cn/music/tencent/song/link"
 ) {
-    suspend fun resolve(songMid: String, quality: String, expectedDurationMs: Long = 0): String {
+    suspend fun resolve(songMid: String, quality: String, expectedDurationMs: Long = 0): String =
+        resolveDetailed(songMid, quality, expectedDurationMs).url
+
+    suspend fun resolveDetailed(songMid: String, quality: String, expectedDurationMs: Long = 0): VerifiedAudioUrl {
         // The standard route can be unavailable while the same recording is available at
         // a higher quality. Never fall back to a title search or a lower quality preview.
         val candidates = when (quality) {
@@ -39,7 +44,7 @@ internal class BuiltinQqMusicAdapter(
         throw IllegalStateException("此歌曲暂未取得完整音频，请稍后重试或更换音源", failure)
     }
 
-    private suspend fun resolveQuality(songMid: String, quality: String, expectedDurationMs: Long): String {
+    private suspend fun resolveQuality(songMid: String, quality: String, expectedDurationMs: Long): VerifiedAudioUrl {
         require(songMid.isNotBlank()) { "QQ 歌曲缺少编号" }
         val level = when (quality) {
             "128k" -> 4
@@ -60,8 +65,8 @@ internal class BuiltinQqMusicAdapter(
                     check(response.isSuccessful) { "QQ 音源服务返回 ${response.code}" }
                     parseUrl(response.body?.readLimitedText(256 * 1024) ?: error("QQ 音源响应为空"), songMid)
                 }
-                verifyAudio(url, expectedDurationMs)
-                return url
+                val (finalUrl, etag) = verifyAudio(url, expectedDurationMs)
+                return VerifiedAudioUrl(url, finalUrl, etag)
             } catch (e: CancellationException) { throw e }
             catch (e: IOException) {
                 currentCoroutineContext().ensureActive()
@@ -86,8 +91,8 @@ internal class BuiltinQqMusicAdapter(
             url.newBuilder().scheme("https").build().toString() else url.toString()
     }
 
-    private suspend fun verifyAudio(url: String, expectedDurationMs: Long) {
-        client.withResponse(Request.Builder().url(url).header("Range", "bytes=0-4095")
+    private suspend fun verifyAudio(url: String, expectedDurationMs: Long): Pair<String, String?> {
+        return client.withResponse(Request.Builder().url(url).header("Range", "bytes=0-4095")
             .header("Accept-Encoding", "identity").header("Referer", "https://y.qq.com/")
             .header("User-Agent", "Mozilla/5.0").build()) { response ->
             check(response.isSuccessful) { "QQ 音频地址不可用（${response.code}），请重试或换源" }
@@ -111,6 +116,8 @@ internal class BuiltinQqMusicAdapter(
                 bytes.copyOfRange(4, 8).toString(Charsets.US_ASCII) == "ftyp") {
                 "QQ 音源返回的内容不是音频，请换源"
             }
+            val etag = response.header("ETag")?.takeIf { it.startsWith('"') && it.endsWith('"') && it.length > 2 }
+            response.request.url.toString() to etag
         }
     }
 }

@@ -36,9 +36,10 @@ class QueueSessionPlayer(private val coordinator: PlaybackCoordinator,
 
     init {
         scope.launch {
+            val phaseFlow = coordinator.uiState.map { it.phase }.distinctUntilChanged()
             combine(coordinator.queueEntries, coordinator.currentIndex, coordinator.playbackMode,
-                coordinator.uiState, coordinator.playRequested) { entries, index, mode, state, requested ->
-                State(entries, index, mode, state.phase, requested)
+                phaseFlow, coordinator.playRequested) { entries, index, mode, phase, requested ->
+                State(entries, index, mode, phase, requested)
             }.combine(coordinator.shuffleWeightsRevision) { state, revision ->
                 state.copy(weightsRevision = revision)
             }.distinctUntilChanged().collect { state ->

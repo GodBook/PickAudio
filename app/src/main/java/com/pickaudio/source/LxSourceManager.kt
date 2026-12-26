@@ -2,6 +2,7 @@ package com.pickaudio.source
 
 import android.content.Context
 import android.net.Network
+import android.os.SystemClock
 import android.util.Log
 import androidx.room.withTransaction
 import com.google.gson.Gson
@@ -64,6 +65,11 @@ class LxSourceManager(
         const val BUILTIN_STELLARWAVE_ID = "builtin_stellarwave"
         const val BUILTIN_QQ_ID = "builtin_qq"
         const val STELLARWAVE_ASSET = "sources/stellarwave-v3.2.0.js"
+        private const val URL_CACHE_TTL_MS = 5 * 60_000L
+        private const val URL_CACHE_MAX_SIZE = 64
+        private const val ENGINE_POOL_MAX_SIZE = 2
+        private const val ENGINE_IDLE_TTL_MS = 3 * 60_000L
+        private const val ENGINE_MAX_MEM_BYTES = 32L * 1024 * 1024
         fun defaultSourceId(platform: String) = if (platform == "tx") BUILTIN_QQ_ID else BUILTIN_STELLARWAVE_ID
         fun isBuiltinSource(sourceId: String) = sourceId in setOf("builtin_aggregate", BUILTIN_STELLARWAVE_ID, BUILTIN_QQ_ID)
     }
@@ -92,12 +98,47 @@ class LxSourceManager(
         .callTimeout(3, TimeUnit.SECONDS)
         .build()
 
-    // A runtime belongs to one operation; finishing, cancelling or deleting its source closes it.
+    // A runtime belongs to one active operation; clean completions may park in a bounded idle pool.
     private class Session(val sourceId: String?, val engine: QuickJsEngine, val job: CompletableJob,
         val client: OkHttpClient, val pending: AtomicInteger = AtomicInteger())
+    private class PooledEngine(
+        val sourceId: String,
+        val scriptHash: String,
+        val engine: QuickJsEngine,
+        val session: Session,
+        val capabilities: Map<String, SourcePlatformCapability>,
+        var lastUsedMs: Long
+    )
+    private data class UrlCacheKey(val platform: String, val songId: String, val quality: String, val sourceIdentity: String)
+    private data class CachedUrl(val resource: MusicResource, val expiresAtMs: Long)
+
     private val activeSessions = ConcurrentHashMap<QuickJsEngine, Session>()
+    private val poolMutex = Mutex()
+    private val idlePool = ArrayDeque<PooledEngine>()
+    private val urlCache = object : LinkedHashMap<UrlCacheKey, CachedUrl>(URL_CACHE_MAX_SIZE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<UrlCacheKey, CachedUrl>?) = size > URL_CACHE_MAX_SIZE
+    }
     private val engineSlots = Semaphore(4)
     private val networkSlots = Semaphore(8)
+
+    fun invalidateCachedUrl(platform: String, songId: String, quality: String? = null) {
+        synchronized(urlCache) {
+            val iter = urlCache.entries.iterator()
+            while (iter.hasNext()) {
+                val k = iter.next().key
+                if (k.platform == platform && k.songId == songId && (quality == null || k.quality == quality)) {
+                    iter.remove()
+                }
+            }
+        }
+    }
+
+    private fun clearUrlCache(platform: String? = null) {
+        synchronized(urlCache) {
+            if (platform == null) urlCache.clear()
+            else urlCache.entries.removeAll { it.key.platform == platform }
+        }
+    }
 
     private val audioHttpClient by lazy { okHttpClient.newBuilder().readTimeout(30, TimeUnit.SECONDS).callTimeout(0, TimeUnit.SECONDS).build() }
     fun audioClient(base: OkHttpClient = audioHttpClient, network: Network? = null): OkHttpClient {
@@ -181,7 +222,7 @@ class LxSourceManager(
 
         val lines = content.lines().take(50) // Read top 50 lines
         for (line in lines) {
-            val trimmed = line.trim().trimStart('*').trim()
+            val trimmed = line.trim().removePrefix("/*!").removePrefix("/*").removeSuffix("*/").trimStart('*').trim()
             if (trimmed.startsWith("@name")) {
                 name = trimmed.removePrefix("@name").trim()
             } else if (trimmed.startsWith("@description")) {
@@ -263,6 +304,7 @@ class LxSourceManager(
             require(capabilitiesForSource(source).containsKey(platform)) { "该音源不支持此平台" }
         }
         sourceDao.setPlatformSelection(PlatformSourceSelectionEntity(platform, sourceId))
+        clearUrlCache(platform)
     }
 
     suspend fun deleteSource(sourceId: String) {
@@ -270,6 +312,7 @@ class LxSourceManager(
         val s = sourceDao.getSourceById(sourceId)
         if (s != null) {
             stopEngine(sourceId)
+            clearUrlCache()
             sourceDao.delete(s)
         }
     }
@@ -287,8 +330,11 @@ class LxSourceManager(
             activeSessions[engine] = session
             val initialized = CompletableDeferred<Map<String, SourcePlatformCapability>>(session.job)
             try {
+                val info = parseSourceHeader(code)
                 engine.registerHostBridge(object : QuickJsHostCallback {
-                    override fun onConsoleLog(level: String, message: String) { Log.d("LX_Script", "[$level] $message") }
+                    override fun onConsoleLog(level: String, message: String) {
+                        if (com.pickaudio.BuildConfig.DEBUG) Log.d("LX_Script", "[$level] $message")
+                    }
                     override fun onLxSend(eventName: String, dataJson: String) {
                         if (eventName == "inited") {
                             try {
@@ -303,7 +349,15 @@ class LxSourceManager(
                         dispatchNetworkRequest(session, reqId, url, optionsJson)
                     }
                 })
-                engine.evaluate("globalThis.lx.currentScriptInfo = ${gson.toJson(mapOf("rawScript" to code))}; undefined;", "<script-info>")
+                val scriptInfo = mapOf(
+                    "name" to info.name,
+                    "description" to info.description,
+                    "version" to info.version,
+                    "author" to info.author,
+                    "homepage" to info.homepage,
+                    "rawScript" to code
+                )
+                engine.evaluate("globalThis.lx.currentScriptInfo = ${gson.toJson(scriptInfo)}; undefined;", "<script-info>")
                 engine.evaluate(code, "source.js")
                 use(engine, initialized.await())
             } finally {
@@ -337,17 +391,156 @@ class LxSourceManager(
         return map
     }
 
+    private suspend fun <T> withPooledEngine(
+        code: String,
+        sourceId: String,
+        scriptHash: String,
+        network: Network?,
+        use: suspend (QuickJsEngine, Map<String, SourcePlatformCapability>) -> T
+    ): T {
+        if (network != null) return withEngine(code, sourceId, network, use)
+        return engineSlots.withPermit {
+            check(scope.isActive) { "音乐源管理器已关闭" }
+            val now = SystemClock.elapsedRealtime()
+            val toClose = mutableListOf<PooledEngine>()
+            var checkedOut: PooledEngine? = null
+            poolMutex.withLock {
+                val iter = idlePool.iterator()
+                while (iter.hasNext()) {
+                    val item = iter.next()
+                    val expired = now - item.lastUsedMs >= ENGINE_IDLE_TTL_MS || !item.session.job.isActive
+                    if (expired) {
+                        iter.remove()
+                        toClose.add(item)
+                    } else if (checkedOut == null && item.sourceId == sourceId && item.scriptHash == scriptHash) {
+                        iter.remove()
+                        checkedOut = item
+                    }
+                }
+            }
+            toClose.forEach { closePooled(it) }
+            val reused = checkedOut?.takeIf {
+                runCatching { it.engine.memoryUsageBytes() < ENGINE_MAX_MEM_BYTES }.getOrDefault(false)
+            }
+            if (checkedOut != null && reused == null) closePooled(checkedOut!!)
+
+            val pooled = reused ?: createPooledEngine(code, sourceId, scriptHash)
+            activeSessions[pooled.engine] = pooled.session
+            var succeeded = false
+            try {
+                val result = use(pooled.engine, pooled.capabilities)
+                succeeded = true
+                result
+            } finally {
+                activeSessions.remove(pooled.engine)
+                val reusable = succeeded && scope.isActive && pooled.session.job.isActive &&
+                    runCatching { pooled.engine.memoryUsageBytes() < ENGINE_MAX_MEM_BYTES }.getOrDefault(false)
+                if (reusable) {
+                    pooled.lastUsedMs = SystemClock.elapsedRealtime()
+                    val evicted = mutableListOf<PooledEngine>()
+                    poolMutex.withLock {
+                        if (scope.isActive && pooled.session.job.isActive) {
+                            idlePool.addLast(pooled)
+                            while (idlePool.size > ENGINE_POOL_MAX_SIZE) {
+                                evicted.add(idlePool.removeFirst())
+                            }
+                        } else {
+                            evicted.add(pooled)
+                        }
+                    }
+                    evicted.forEach { closePooled(it) }
+                } else {
+                    closePooled(pooled)
+                }
+            }
+        }
+    }
+
+    private suspend fun createPooledEngine(code: String, sourceId: String, scriptHash: String): PooledEngine {
+        val engine = QuickJsEngine()
+        val session = Session(sourceId, engine, SupervisorJob(scope.coroutineContext.job), audioClient(okHttpClient, null))
+        val initialized = CompletableDeferred<Map<String, SourcePlatformCapability>>(session.job)
+        val info = parseSourceHeader(code)
+        try {
+            engine.registerHostBridge(object : QuickJsHostCallback {
+                override fun onConsoleLog(level: String, message: String) {
+                    if (com.pickaudio.BuildConfig.DEBUG) Log.d("LX_Script", "[$level] $message")
+                }
+                override fun onLxSend(eventName: String, dataJson: String) {
+                    if (eventName == "inited") {
+                        try {
+                            val root = JsonParser.parseString(dataJson).asJsonObject
+                            require(root.get("status")?.asBoolean != false) { root.get("message")?.asString ?: "音源初始化失败" }
+                            initialized.complete(parseInitedSources(dataJson))
+                        } catch (e: Exception) { initialized.completeExceptionally(e) }
+                    }
+                }
+                override fun onLxRequest(reqId: Long, url: String, optionsJson: String) {
+                    check(session.pending.incrementAndGet() <= 32) { "音源同时请求过多" }
+                    dispatchNetworkRequest(session, reqId, url, optionsJson)
+                }
+            })
+            val scriptInfo = mapOf(
+                "name" to info.name,
+                "description" to info.description,
+                "version" to info.version,
+                "author" to info.author,
+                "homepage" to info.homepage,
+                "rawScript" to code
+            )
+            engine.evaluate("globalThis.lx.currentScriptInfo = ${gson.toJson(scriptInfo)}; undefined;", "<script-info>")
+            engine.evaluate(code, "source.js")
+            val capabilities = initialized.await()
+            return PooledEngine(sourceId, scriptHash, engine, session, capabilities, SystemClock.elapsedRealtime())
+        } catch (e: Throwable) {
+            session.job.cancel()
+            engine.close()
+            throw e
+        }
+    }
+
+    private fun closePooled(item: PooledEngine) {
+        activeSessions.remove(item.engine)
+        item.session.job.cancel()
+        item.engine.close()
+    }
+
     private fun stopEngine(sourceId: String) {
         activeSessions.values.filter { it.sourceId == sourceId }.forEach {
             it.job.cancel()
             it.engine.close()
         }
+        val matching = mutableListOf<PooledEngine>()
+        scope.launch {
+            poolMutex.withLock {
+                val iter = idlePool.iterator()
+                while (iter.hasNext()) {
+                    val item = iter.next()
+                    if (item.sourceId == sourceId) {
+                        iter.remove()
+                        matching.add(item)
+                    }
+                }
+            }
+            matching.forEach { closePooled(it) }
+        }
     }
 
     override fun close() {
         scope.cancel()
+        clearUrlCache()
         activeSessions.values.forEach { it.job.cancel(); it.engine.close() }
         activeSessions.clear()
+        runCatching {
+            val drained = mutableListOf<PooledEngine>()
+            if (poolMutex.tryLock()) {
+                try {
+                    drained.addAll(idlePool)
+                    idlePool.clear()
+                } finally { poolMutex.unlock() }
+            }
+            drained.forEach { closePooled(it) }
+        }
     }
 
     private fun dispatchNetworkRequest(session: Session, reqId: Long, urlStr: String, optionsJson: String) {
@@ -355,7 +548,7 @@ class LxSourceManager(
             try {
                 val result = networkSlots.withPermit {
                     networkPolicy.validate(urlStr)
-                    val opt = JsonParser.parseString(optionsJson).asJsonObject
+                    val opt = runCatching { JsonParser.parseString(optionsJson).asJsonObject }.getOrNull() ?: JsonObject()
                     val method = opt.get("method")?.asString?.uppercase() ?: "GET"
                     require(method in setOf("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")) { "不支持的请求方式" }
                     val headers = Headers.Builder()
@@ -377,9 +570,19 @@ class LxSourceManager(
                     val timeout = (opt.get("timeout")?.asLong ?: 10000L).coerceIn(1000L, 15000L)
                     session.client.newBuilder().callTimeout(timeout, TimeUnit.MILLISECONDS)
                         .readTimeout(timeout, TimeUnit.MILLISECONDS).build().withResponse(req.build()) { resp ->
+                        val rawText = resp.body?.readLimitedText(8 * 1024 * 1024).orEmpty()
+                        val trimmed = rawText.trimStart()
+                        val parsedJson = if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+                            runCatching { JsonParser.parseString(rawText) }.getOrNull()
+                        } else null
                         JsonObject().apply {
                             addProperty("statusCode", resp.code)
-                            addProperty("body", resp.body?.readLimitedText(8 * 1024 * 1024).orEmpty())
+                            if (parsedJson != null && !parsedJson.isJsonNull) {
+                                add("body", parsedJson)
+                                addProperty("raw", rawText)
+                            } else {
+                                addProperty("body", rawText)
+                            }
                             add("headers", JsonObject().apply { resp.headers.names().forEach { addProperty(it, resp.header(it)) } })
                         }.toString()
                     }
@@ -459,10 +662,16 @@ class LxSourceManager(
         artist: String? = null, network: Network? = null
     ): String = resolveMusicResource(platform, songId, quality, title, artist, network).url
 
-    data class MusicResource(val url: String, val sourceIdentity: String)
+    data class MusicResource(
+        val url: String,
+        val sourceIdentity: String,
+        val finalUrl: String? = null,
+        val etag: String? = null,
+        val preVerified: Boolean = false
+    )
     suspend fun resolveMusicResource(
         platform: String, songId: String, quality: String = "128k", title: String? = null,
-        artist: String? = null, network: Network? = null
+        artist: String? = null, network: Network? = null, bypassCache: Boolean = false
     ): MusicResource = withContext(Dispatchers.IO) {
         var timeoutMs = 20_000L
         try {
@@ -477,19 +686,39 @@ class LxSourceManager(
                 withTimeout(timeoutMs) {
                     val supported = supportedQualities(platform)
                     require(quality in supported) { "当前音源不支持所选音质，请选择：${supported.joinToString()}" }
+                    val sourceEntity = if (sourceId != null && sourceId != "builtin_aggregate" && sourceId != BUILTIN_QQ_ID) {
+                        sourceDao.getSourceById(sourceId) ?: error("音源已移除")
+                    } else null
+                    val sourceIdentity = when {
+                        sourceId == null || sourceId == "builtin_aggregate" -> "builtin_aggregate:v132"
+                        sourceId == BUILTIN_QQ_ID -> "$BUILTIN_QQ_ID:v2"
+                        else -> "$sourceId:${sourceEntity!!.scriptHash}"
+                    }
+                    val cacheKey = if (network == null) UrlCacheKey(platform, songId, quality, sourceIdentity) else null
+                    if (cacheKey != null && !bypassCache) {
+                        val hit = synchronized(urlCache) {
+                            urlCache[cacheKey]?.takeIf { it.expiresAtMs > SystemClock.elapsedRealtime() }?.resource
+                        }
+                        if (hit != null) return@withTimeout hit
+                    }
                     val metadata = platformMetadata(platform, songId, network)
-                    var sourceIdentity = "builtin_aggregate:v132"
-                    val url = if (sourceId == null || sourceId == "builtin_aggregate") {
-                        resolveBuiltinMusicUrl(platform, songId, quality, title, artist, network, metadata)
+                    val resource = if (sourceId == null || sourceId == "builtin_aggregate") {
+                        val url = resolveBuiltinMusicUrl(platform, songId, quality, title, artist, network, metadata)
+                        MusicResource(networkPolicy.validate(url).toString(), sourceIdentity)
                     } else if (sourceId == BUILTIN_QQ_ID) {
-                        sourceIdentity = "$BUILTIN_QQ_ID:v2"
                         val track = database.onlineRefDao().getByPlatformId(platform, songId)?.let { database.trackDao().getTrackById(it.trackId) }
-                        BuiltinQqMusicAdapter(audioClient(okHttpClient, network)).resolve(songId, quality,
+                        val verified = BuiltinQqMusicAdapter(audioClient(okHttpClient, network)).resolveDetailed(songId, quality,
                             AudioCompleteness.expectedDurationMs(platform, metadata, track?.durationMs ?: 0))
+                        MusicResource(
+                            url = networkPolicy.validate(verified.url).toString(),
+                            sourceIdentity = sourceIdentity,
+                            finalUrl = runCatching { networkPolicy.validate(verified.finalUrl).toString() }.getOrNull(),
+                            etag = verified.etag,
+                            preVerified = true
+                        )
                     } else {
-                        val source = sourceDao.getSourceById(sourceId) ?: error("音源已移除")
-                        sourceIdentity = "$sourceId:${source.scriptHash}"
-                        withEngine(source.scriptContent, sourceId, network) { engine, _ ->
+                        val source = sourceEntity!!
+                        val url = withPooledEngine(source.scriptContent, sourceId, source.scriptHash, network) { engine, _ ->
                             val musicInfo = lxMusicInfo(platform, songId, metadata, title, artist)
                             val request = JsonObject().apply {
                                 addProperty("source", platform); addProperty("action", "musicUrl")
@@ -509,8 +738,14 @@ class LxSourceManager(
                                 else -> error("音源没有返回有效地址，请切换音源")
                             }
                         }
+                        MusicResource(networkPolicy.validate(url).toString(), sourceIdentity)
                     }
-                    MusicResource(networkPolicy.validate(url).toString(), sourceIdentity)
+                    if (cacheKey != null) {
+                        synchronized(urlCache) {
+                            urlCache[cacheKey] = CachedUrl(resource, SystemClock.elapsedRealtime() + URL_CACHE_TTL_MS)
+                        }
+                    }
+                    resource
                 }
             }
         } catch (e: TimeoutCancellationException) {

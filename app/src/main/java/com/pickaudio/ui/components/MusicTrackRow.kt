@@ -65,7 +65,10 @@ fun MusicTrackRow(
             Column(Modifier.weight(1f).padding(top = 2.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(track.title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium)
-                Text("${track.artist} · ${track.album}", style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                val subtitle = listOf(track.artist, track.album).filter { it.isNotBlank() }.joinToString(" · ")
+                if (subtitle.isNotEmpty()) {
+                    Text(subtitle, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 Text("$origin · ${formatMusicTime(track.durationMs)}${if (isCurrent) if (isPlaying) " · 正在播放" else " · 当前歌曲" else ""}",
                     style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
@@ -100,9 +103,10 @@ fun MusicTrackRow(
 }
 
 @Composable
-fun ReorderHandle(key: String, index: Int, count: Int, listState: LazyListState, onMove: (Int, Int) -> Unit, onFinish: () -> Unit) {
+fun ReorderHandle(key: String, index: Int, count: Int, listState: LazyListState, onMove: (Int, Int) -> Unit, onFinish: () -> Unit, listIndexOffset: Int = 0) {
     val currentIndex by rememberUpdatedState(index)
     val currentCount by rememberUpdatedState(count)
+    val currentOffset by rememberUpdatedState(listIndexOffset)
     val move by rememberUpdatedState(onMove)
     val finish by rememberUpdatedState(onFinish)
     val scope = rememberCoroutineScope()
@@ -124,7 +128,8 @@ fun ReorderHandle(key: String, index: Int, count: Int, listState: LazyListState,
                     val to = (from + if (accumulated > 0) 1 else -1).coerceIn(0, currentCount - 1)
                     if (from != to) { move(from, to); accumulated = 0f }
                     val visible = listState.layoutInfo.visibleItemsInfo
-                    if (to >= (visible.lastOrNull()?.index ?: to) || to <= (visible.firstOrNull()?.index ?: to)) scope.launch { listState.animateScrollToItem(to) }
+                    val listTarget = to + currentOffset
+                    if (listTarget >= (visible.lastOrNull()?.index ?: listTarget) || listTarget <= (visible.firstOrNull()?.index ?: listTarget)) scope.launch { listState.animateScrollToItem(listTarget) }
                 }
             }
         })

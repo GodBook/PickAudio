@@ -627,12 +627,70 @@ class DownloadCoordinator(
                 transfer(id, generation, task, file, url, networkClient)
             }
             mutate(id, generation) { it.copy(status = "VERIFYING") }
-            val inspected = try { inspectDownload(task, Uri.fromFile(file)) }
+            var inspected = try { inspectDownload(task, Uri.fromFile(file)) }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 // Failed content must be resolved and fetched again, including old VERIFIED files.
                 mutate(id, generation) { it.copy(publishToken = null, publishStage = null, resourceEtag = null) }
                 throw e
+            }
+            if (!verifiedPartial && inspected.info.extension in setOf("mp3", "flac") &&
+                runCatching { preferences.embedDownloadTags.first() }.getOrDefault(false)
+            ) {
+                val tagged = File(file.parentFile, "${file.name}.tagged")
+                try {
+                    val coverPair = task.coverUri?.takeIf { it.startsWith("http") }?.let { coverUrl ->
+                        runCatching {
+                            withTimeout(4_000) {
+                                val req = okhttp3.Request.Builder().url(coverUrl)
+                                    .apply { if (coverUrl.contains("qq.com")) header("Referer", "https://y.qq.com/") }
+                                    .build()
+                                sourceManager.audioClient(client, network).newCall(req).execute().use { resp ->
+                                    if (!resp.isSuccessful) return@use null
+                                    val bytes = resp.body?.bytes()?.takeIf { it.size in 1..(2 * 1024 * 1024) } ?: return@use null
+                                    bytes to resp.header("Content-Type")?.substringBefore(';')?.trim()
+                                }
+                            }
+                        }.getOrNull()
+                    }
+                    val lyricText = runCatching {
+                        val cached = database.lyricDao().getLyricForTrack(task.trackId)?.content
+                        if (!cached.isNullOrBlank()) {
+                            if (cached.trimStart().startsWith("{")) {
+                                com.google.gson.Gson().fromJson(cached, com.pickaudio.data.repository.LyricPayload::class.java)?.original
+                            } else cached
+                        } else withTimeout(4_000) {
+                            if (task.platform == "wy") com.pickaudio.online.NetEaseSearchAdapter.getLyric(task.platformSongId).first
+                            else com.pickaudio.online.QqMusicSearchAdapter.getLyric(task.platformSongId).first
+                        }
+                    }.getOrNull()?.takeIf { it.isNotBlank() }
+                    val embedded = AudioTagEmbedder.embed(
+                        extension = inspected.info.extension,
+                        input = file,
+                        output = tagged,
+                        metadata = EmbedTagMetadata(
+                            title = task.title,
+                            artist = task.artist,
+                            album = task.album,
+                            coverBytes = coverPair?.first,
+                            coverMime = coverPair?.second,
+                            lyrics = lyricText
+                        )
+                    )
+                    if (embedded && tagged.isFile && tagged.length() > 0L) {
+                        val rechecked = inspectDownload(task, Uri.fromFile(tagged))
+                        if (tagged.renameTo(file) || (file.delete() && tagged.renameTo(file))) {
+                            inspected = rechecked
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    tagged.delete()
+                    throw e
+                } catch (_: Exception) {
+                    // Tag embedding is best-effort; retain original verified audio file on failure.
+                } finally {
+                    if (tagged.exists()) tagged.delete()
+                }
             }
             val format = inspected.info
             // Keep a trusted full-song duration through durable publication checkpoints.
@@ -839,7 +897,17 @@ class DownloadCoordinator(
                 (row.status != "CANCELLED" || row.executionGeneration != task.executionGeneration)) return@withLock
             require(ownedMedia(uri) != null) { "目标文件不属于此下载" }
             val safe = { value: String -> value.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(60) }
-            val extension = context.contentResolver.getType(uri)?.substringAfterLast('/')?.let { if (it == "mpeg") "mp3" else if (it == "mp4") "m4a" else it } ?: "audio"
+            val existingAsset = database.localAssetDao().getAssetByUri(uri.toString())
+            val mimeSub = context.contentResolver.getType(uri)?.substringAfterLast('/')?.lowercase()
+            val extension = existingAsset?.format?.takeIf { it.isNotBlank() } ?: when (mimeSub) {
+                "mpeg", "mp3" -> "mp3"
+                "mp4", "x-m4a", "m4a" -> "m4a"
+                "flac", "x-flac" -> "flac"
+                "wav", "x-wav", "vnd.wave" -> "wav"
+                "aac", "mp4a-latm", "x-aac" -> "aac"
+                "ogg", "opus" -> "ogg"
+                else -> mimeSub?.removePrefix("x-") ?: "audio"
+            }
             val update = ContentValues().apply {
                 put(MediaStore.Audio.Media.DISPLAY_NAME, "${safe(row.artist)} - ${safe(row.title)} [${row.targetQuality}].$extension")
                 put(MediaStore.Audio.Media.IS_PENDING, 0)
@@ -854,6 +922,9 @@ class DownloadCoordinator(
                     sourceType = "DOWNLOADED", fileSize = row.totalBytes, mimeType = context.contentResolver.getType(uri),
                     format = extension, fileHash = PublicationTicket.decode(row.publishToken)?.sha256, folderName = "Music/PickAudio"))
                 database.trackDao().getTrackById(row.trackId)?.let { database.trackDao().insertOrUpdate(it.copy(durationMs = duration.takeIf { it > 0 } ?: it.durationMs)) }
+                if (runCatching { preferences.autoAddDownloadToLibrary.first() }.getOrDefault(false)) {
+                    database.trackDao().addToLibrary(row.trackId, System.currentTimeMillis())
+                }
                 downloadDao.insertOrUpdate(row.copy(status = "COMPLETED", targetUri = uri.toString(), publishStage = "COMPLETED",
                     durationMs = duration, downloadedBytes = row.totalBytes, bytesPerSecond = 0, etaSeconds = null, errorMessage = null, updatedAt = System.currentTimeMillis()))
             }

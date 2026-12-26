@@ -32,7 +32,15 @@ class UserPreferences(private val context: Context) {
         val KEY_RECENT_TRACKS = stringPreferencesKey("recent_track_ids")
         val KEY_LYRIC_SIZE = intPreferencesKey("lyric_font_size")
         val KEY_LYRIC_TRANSLATION = booleanPreferencesKey("lyric_translation")
+        val KEY_LYRIC_ROMAJI = booleanPreferencesKey("lyric_romaji")
         val KEY_AUDIO_CACHE_MB = intPreferencesKey("audio_cache_mb")
+        val KEY_PLAYBACK_SPEED = floatPreferencesKey("playback_speed")
+        val KEY_EQ_ENABLED = booleanPreferencesKey("eq_enabled")
+        val KEY_EQ_PRESET = stringPreferencesKey("eq_preset")
+        val KEY_EQ_BANDS = stringPreferencesKey("eq_band_levels")
+        val KEY_BASS_BOOST = intPreferencesKey("bass_boost_strength")
+        val KEY_EMBED_DOWNLOAD_TAGS = booleanPreferencesKey("embed_download_tags")
+        val KEY_AUTO_ADD_DOWNLOAD = booleanPreferencesKey("auto_add_download_to_library")
         private val KEY_RESTORE_SESSION = stringPreferencesKey("last_restore_session")
     }
 
@@ -122,10 +130,33 @@ class UserPreferences(private val context: Context) {
 
     val lyricFontSize: Flow<Int> = observe { (it[KEY_LYRIC_SIZE] ?: 18).coerceIn(14, 28) }
     val showLyricTranslation: Flow<Boolean> = observe { it[KEY_LYRIC_TRANSLATION] ?: true }
+    val showLyricRomaji: Flow<Boolean> = observe { it[KEY_LYRIC_ROMAJI] ?: true }
     val audioCacheMegabytes: Flow<Int> = observe { (it[KEY_AUDIO_CACHE_MB] ?: 256).takeIf { n -> n in listOf(64, 256, 1024) } ?: 256 }
+    val playbackSpeed: Flow<Float> = observe { (it[KEY_PLAYBACK_SPEED] ?: 1.0f).coerceIn(0.5f, 2.0f) }
+    val eqEnabled: Flow<Boolean> = observe { it[KEY_EQ_ENABLED] ?: false }
+    val eqPreset: Flow<String> = observe { it[KEY_EQ_PRESET] ?: "FLAT" }
+    val eqBandLevels: Flow<List<Int>> = observe { prefs ->
+        val raw = prefs[KEY_EQ_BANDS]
+        if (raw.isNullOrBlank()) emptyList() else runCatching {
+            val type = object : TypeToken<List<Int>>() {}.type
+            gson.fromJson<List<Int>>(raw, type) ?: emptyList()
+        }.getOrDefault(emptyList())
+    }
+    val bassBoostStrength: Flow<Int> = observe { (it[KEY_BASS_BOOST] ?: 0).coerceIn(0, 1000) }
+    val embedDownloadTags: Flow<Boolean> = observe { it[KEY_EMBED_DOWNLOAD_TAGS] ?: false }
+    val autoAddDownloadToLibrary: Flow<Boolean> = observe { it[KEY_AUTO_ADD_DOWNLOAD] ?: false }
+
     suspend fun setAudioCacheMegabytes(value: Int) { require(value in listOf(64, 256, 1024)); context.dataStore.edit { it[KEY_AUDIO_CACHE_MB] = value } }
     suspend fun setLyricFontSize(value: Int) { context.dataStore.edit { it[KEY_LYRIC_SIZE] = value.coerceIn(14, 28) } }
     suspend fun setShowLyricTranslation(value: Boolean) { context.dataStore.edit { it[KEY_LYRIC_TRANSLATION] = value } }
+    suspend fun setShowLyricRomaji(value: Boolean) { context.dataStore.edit { it[KEY_LYRIC_ROMAJI] = value } }
+    suspend fun setPlaybackSpeed(speed: Float) { context.dataStore.edit { it[KEY_PLAYBACK_SPEED] = speed.coerceIn(0.5f, 2.0f) } }
+    suspend fun setEqEnabled(enabled: Boolean) { context.dataStore.edit { it[KEY_EQ_ENABLED] = enabled } }
+    suspend fun setEqPreset(presetId: String) { context.dataStore.edit { it[KEY_EQ_PRESET] = presetId } }
+    suspend fun setEqBandLevels(levels: List<Int>) { context.dataStore.edit { it[KEY_EQ_BANDS] = gson.toJson(levels) } }
+    suspend fun setBassBoostStrength(strength: Int) { context.dataStore.edit { it[KEY_BASS_BOOST] = strength.coerceIn(0, 1000) } }
+    suspend fun setEmbedDownloadTags(enabled: Boolean) { context.dataStore.edit { it[KEY_EMBED_DOWNLOAD_TAGS] = enabled } }
+    suspend fun setAutoAddDownloadToLibrary(enabled: Boolean) { context.dataStore.edit { it[KEY_AUTO_ADD_DOWNLOAD] = enabled } }
 
     suspend fun exportSettings(): Map<String, String> = context.dataStore.data.map { prefs ->
         mapOf(
@@ -137,7 +168,15 @@ class UserPreferences(private val context: Context) {
             "wifiOnly" to (prefs[KEY_WIFI_ONLY_DOWNLOAD] ?: true).toString(),
             "lyricSize" to (prefs[KEY_LYRIC_SIZE] ?: 18).toString(),
             "translation" to (prefs[KEY_LYRIC_TRANSLATION] ?: true).toString(),
-            "audioCacheMb" to (prefs[KEY_AUDIO_CACHE_MB] ?: 256).toString()
+            "romaji" to (prefs[KEY_LYRIC_ROMAJI] ?: true).toString(),
+            "audioCacheMb" to (prefs[KEY_AUDIO_CACHE_MB] ?: 256).toString(),
+            "playbackSpeed" to (prefs[KEY_PLAYBACK_SPEED] ?: 1.0f).coerceIn(0.5f, 2.0f).toString(),
+            "eqEnabled" to (prefs[KEY_EQ_ENABLED] ?: false).toString(),
+            "eqPreset" to (prefs[KEY_EQ_PRESET] ?: "FLAT"),
+            "eqBands" to (prefs[KEY_EQ_BANDS] ?: "[]"),
+            "bassBoost" to (prefs[KEY_BASS_BOOST] ?: 0).coerceIn(0, 1000).toString(),
+            "embedDownloadTags" to (prefs[KEY_EMBED_DOWNLOAD_TAGS] ?: false).toString(),
+            "autoAddDownload" to (prefs[KEY_AUTO_ADD_DOWNLOAD] ?: false).toString()
         )
     }.first()
 
@@ -152,7 +191,15 @@ class UserPreferences(private val context: Context) {
             values["wifiOnly"]?.toBooleanStrictOrNull()?.let { prefs[KEY_WIFI_ONLY_DOWNLOAD] = it }
             values["lyricSize"]?.toIntOrNull()?.let { prefs[KEY_LYRIC_SIZE] = it.coerceIn(14, 28) }
             values["translation"]?.toBooleanStrictOrNull()?.let { prefs[KEY_LYRIC_TRANSLATION] = it }
+            values["romaji"]?.toBooleanStrictOrNull()?.let { prefs[KEY_LYRIC_ROMAJI] = it }
             values["audioCacheMb"]?.toIntOrNull()?.takeIf { it in listOf(64, 256, 1024) }?.let { prefs[KEY_AUDIO_CACHE_MB] = it }
+            values["playbackSpeed"]?.toFloatOrNull()?.let { prefs[KEY_PLAYBACK_SPEED] = it.coerceIn(0.5f, 2.0f) }
+            values["eqEnabled"]?.toBooleanStrictOrNull()?.let { prefs[KEY_EQ_ENABLED] = it }
+            values["eqPreset"]?.takeIf { it.isNotBlank() }?.let { prefs[KEY_EQ_PRESET] = it }
+            values["eqBands"]?.takeIf { it.startsWith("[") }?.let { prefs[KEY_EQ_BANDS] = it }
+            values["bassBoost"]?.toIntOrNull()?.let { prefs[KEY_BASS_BOOST] = it.coerceIn(0, 1000) }
+            values["embedDownloadTags"]?.toBooleanStrictOrNull()?.let { prefs[KEY_EMBED_DOWNLOAD_TAGS] = it }
+            values["autoAddDownload"]?.toBooleanStrictOrNull()?.let { prefs[KEY_AUTO_ADD_DOWNLOAD] = it }
             if (restoreSessionId != null) prefs[KEY_RESTORE_SESSION] = restoreSessionId
         }
     }

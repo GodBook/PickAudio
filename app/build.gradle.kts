@@ -24,7 +24,7 @@ android {
 
     defaultConfig {
         applicationId = "com.pickaudio"
-        minSdk = 35
+        minSdk = 34
         targetSdk = 36
         versionCode = pickAudioVersion.getProperty("versionCode").toInt()
         versionName = pickAudioVersion.getProperty("versionName")
@@ -136,7 +136,7 @@ android {
 // Public debug/test credentials only; release signing material is never read by this task.
 val generateUpdateFixtures = tasks.register("generateUpdateFixtures") {
     dependsOn("validateSigningDebug")
-    inputs.property("minSdk", android.defaultConfig.minSdk ?: 35)
+    inputs.property("minSdk", android.defaultConfig.minSdk ?: 34)
     inputs.property("isolatedTests", isolatedTests)
     val output = layout.buildDirectory.dir("generated/updateFixtures")
     outputs.dir(output)

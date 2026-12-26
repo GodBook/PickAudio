@@ -311,7 +311,7 @@ class BackupManager(private val context: Context, private val database: PickAudi
                 database.localAssetDao().insertOrUpdate(LocalAssetEntity(trackId = id, uri = missingUri, sourceType = "BACKUP_HINT",
                     fileSize = hint.fileSize, mimeType = hint.mimeType, format = hint.format, fileHash = hint.sha256,
                     folderName = hint.folder, folderId = hint.folderId.orEmpty(), fileName = hint.fileName.orEmpty(),
-                    audioInfoJson = hint.audioInfoJson, isAvailable = false, unavailableReason = "备份中的文件需要重新关联"))
+                    audioInfoJson = hint.audioInfoJson, isAvailable = false, unavailableReason = null))
             }
         }
         val details = manifest.favoriteDetails.orEmpty().associateBy { it.trackId }

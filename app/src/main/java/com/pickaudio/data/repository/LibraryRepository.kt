@@ -79,19 +79,27 @@ class LibraryRepository(
         _refreshState.value = LibraryRefreshState(running = true)
         var removed = 0
         try {
+            val onlineTrackIds = database.onlineRefDao().getLibraryRefs().first().map { it.trackId }.toSet()
             val assets = localAssetDao.getLibraryAssets().first().groupBy { it.trackId }
             for ((trackId, snapshot) in assets) {
                 currentCoroutineContext().ensureActive()
-                if (database.onlineRefDao().getByTrackId(trackId) != null) continue
-                val missing = snapshot.isNotEmpty() && snapshot.all {
-                    it.sourceType != "BACKUP_HINT" && it.unavailableReason != DELETION_PENDING &&
-                        isAudioFileConfirmedMissing(context, Uri.parse(it.uri))
+                if (trackId in onlineTrackIds) continue
+                val checked = snapshot.filter { it.sourceType != "BACKUP_HINT" }
+                var allMissing = snapshot.isNotEmpty()
+                for (asset in checked) {
+                    val uri = Uri.parse(asset.uri)
+                    val access = checkAssetAccess(context, uri)
+                    if (asset.isAvailable != access.available || asset.unavailableReason != access.reason) {
+                        localAssetDao.updateAvailability(asset.id, access.available, access.reason)
+                    }
+                    if (allMissing) {
+                        allMissing = !access.available &&
+                            asset.unavailableReason != DELETION_PENDING &&
+                            isAudioFileConfirmedMissing(context, uri)
+                    }
                 }
-                snapshot.filter { it.sourceType != "BACKUP_HINT" }.forEach {
-                    val access = checkAssetAccess(context, Uri.parse(it.uri))
-                    localAssetDao.updateAvailability(it.id, access.available, access.reason)
-                }
-                if (missing) database.withTransaction {
+                if (checked.size != snapshot.size) allMissing = false
+                if (allMissing) database.withTransaction {
                     val latest = localAssetDao.getAssetsForTrack(trackId)
                     // A concurrent import/relink/download must invalidate this decision.
                     if (latest.map { it.id to it.uri }.toSet() == snapshot.map { it.id to it.uri }.toSet() &&

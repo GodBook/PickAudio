@@ -104,6 +104,10 @@ fun LibraryScreen(
     val groups = browserState.groups
     val tracks = browserState.tracks
     val selected = remember(allTracks, selectedIds) { allTracks.filter { it.id in selectedIds } }
+    LaunchedEffect(refreshState.message) {
+        val msg = refreshState.message ?: return@LaunchedEffect
+        if (!refreshState.running) snack.showSnackbar(msg)
+    }
     Scaffold(topBar = {
         TopAppBar(title = {
             Column {
@@ -121,12 +125,12 @@ fun LibraryScreen(
             IconButton(onClick = onNavigateToSettings) { Icon(Icons.Default.Settings, stringResource(com.pickaudio.R.string.settings_title)) }
         })
     }, snackbarHost = { SnackbarHost(snack) }, modifier = modifier.fillMaxSize()) { padding ->
-        LazyColumn(Modifier.fillMaxSize().padding(padding).testTag("library_list"), contentPadding = PaddingValues(bottom = 16.dp)) {
+        LazyColumn(Modifier.fillMaxSize().padding(padding).imePadding().testTag("library_list"), contentPadding = PaddingValues(bottom = 16.dp)) {
             item(key = "library_controls") {
               Column(Modifier.fillMaxWidth()) {
             MusicSearchField(query, { query = it }, stringResource(com.pickaudio.R.string.ui_libraryscreen_002),
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
-            refreshState.message?.let { Text(it, style = MaterialTheme.typography.bodySmall,
+            if (refreshState.removed > 0) refreshState.message?.let { Text(it, style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)) }
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween) {

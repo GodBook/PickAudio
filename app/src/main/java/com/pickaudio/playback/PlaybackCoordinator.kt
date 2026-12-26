@@ -107,7 +107,38 @@ class PlaybackCoordinator(
     private var resolvedAssetId: Long? = null
     private var resolvedCacheKey: String? = null
     private var cacheInvalidation: Deferred<Unit>? = null
+    private var rejectedGeneration = -1L
+    private var serviceStartJob: Job? = null
     private var resolvedExpectedDurationMs = 0L
+    private data class ResolvedMedia(
+        val uri: Uri,
+        val cacheKey: String?,
+        val expectedDurationMs: Long,
+        val audioInfo: AudioInfo?,
+        val assetId: Long?,
+        val resolvedQuality: String?
+    )
+    private data class PreResolvedTrack(
+        val entryId: Long,
+        val trackId: String,
+        val requestedQuality: String?,
+        val media: ResolvedMedia,
+        val resolvedAtMs: Long
+    )
+    @Volatile private var preResolved: PreResolvedTrack? = null
+    private var preloadJob: Job? = null
+
+    private fun clearPreload() {
+        preloadJob?.cancel()
+        preloadJob = null
+        preResolved = null
+    }
+
+    private fun invalidateCachedUrlForTrack(track: Track?, quality: String?) {
+        val platform = track?.platform ?: return
+        val songId = track.platformSongId?.takeIf { it.isNotBlank() } ?: return
+        sourceManager.invalidateCachedUrl(platform, songId, quality)
+    }
     private var requestedStartPositionMs = 0L
     private data class RenderedAudioEnd(val generation: Long, val positionMs: Long, val noSamples: Boolean)
     @Volatile private var renderedAudioEnd: RenderedAudioEnd? = null
@@ -207,12 +238,20 @@ class PlaybackCoordinator(
                 )
                 setHandleAudioBecomingNoisy(true)
                 setWakeMode(C.WAKE_MODE_NETWORK)
+                setPlaybackParameters(androidx.media3.common.PlaybackParameters(_playbackSpeed.value))
                 repeatMode = currentRepeatMode()
                 addListener(playerListener)
                 addAnalyticsListener(object : androidx.media3.exoplayer.analytics.AnalyticsListener {
                     override fun onAudioPositionAdvancing(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
                         playoutStartSystemTimeMs: Long) { PlaybackDiagnostics.audioOutput() }
+                    override fun onAudioSessionIdChanged(
+                        eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                        audioSessionId: Int
+                    ) {
+                        audioEffects.attachToSession(audioSessionId)
+                    }
                 })
+                if (audioSessionId > 0) audioEffects.attachToSession(audioSessionId)
             }
     }
 
@@ -236,6 +275,47 @@ class PlaybackCoordinator(
 
     private val _currentIndex = MutableStateFlow(-1)
     val currentIndex: StateFlow<Int> = _currentIndex.asStateFlow()
+
+    // Audio Effects & Playback Speed
+    val audioEffects = AudioEffectController()
+    private val _playbackSpeed = MutableStateFlow(1.0f)
+    val playbackSpeed: StateFlow<Float> = _playbackSpeed.asStateFlow()
+
+    fun setPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.0f)
+        _playbackSpeed.value = clamped
+        playerInstance?.setPlaybackParameters(androidx.media3.common.PlaybackParameters(clamped))
+        scope.launch { userPreferences.setPlaybackSpeed(clamped) }
+    }
+
+    fun setEqEnabled(enabled: Boolean) {
+        audioEffects.setEnabled(enabled)
+        scope.launch { userPreferences.setEqEnabled(enabled) }
+    }
+
+    fun selectEqPreset(preset: EqPreset) {
+        audioEffects.selectPreset(preset)
+        scope.launch {
+            userPreferences.setEqPreset(preset.id)
+            if (preset != EqPreset.CUSTOM) userPreferences.setEqEnabled(true)
+        }
+    }
+
+    fun setEqBandLevel(index: Int, levelMb: Int) {
+        audioEffects.setBandLevel(index, levelMb)
+        val levels = audioEffects.state.value.bands.map { it.levelMb }
+        scope.launch {
+            userPreferences.setEqPreset(EqPreset.CUSTOM.id)
+            userPreferences.setEqBandLevels(levels)
+            userPreferences.setEqEnabled(true)
+        }
+    }
+
+    fun setBassBoostStrength(strength: Int) {
+        val clamped = strength.coerceIn(0, 1000)
+        audioEffects.setBassBoost(clamped)
+        scope.launch { userPreferences.setBassBoostStrength(clamped) }
+    }
 
     // Sleep Timer
     private val _sleepTimerRemainingMs = MutableStateFlow<Long?>(null)
@@ -271,6 +351,24 @@ class PlaybackCoordinator(
         scope.launch {
             userPreferences.shuffleWeights.collect { weights ->
                 if (queueModel.setShuffleWeights(weights)) _shuffleWeightsRevision.value++
+            }
+        }
+        scope.launch {
+            userPreferences.playbackSpeed.collect { speed ->
+                _playbackSpeed.value = speed
+                playerInstance?.setPlaybackParameters(androidx.media3.common.PlaybackParameters(speed))
+            }
+        }
+        scope.launch {
+            kotlinx.coroutines.flow.combine(
+                userPreferences.eqEnabled,
+                userPreferences.eqPreset,
+                userPreferences.eqBandLevels,
+                userPreferences.bassBoostStrength
+            ) { enabled, preset, bands, bass ->
+                Triple(enabled, preset, bands to bass)
+            }.collect { (enabled, preset, pair) ->
+                audioEffects.applySaved(enabled, preset, pair.first, pair.second)
             }
         }
         restoreSnapshot()
@@ -343,6 +441,7 @@ class PlaybackCoordinator(
             } else if (state == Player.STATE_BUFFERING && _uiState.value.phase != PlaybackPhase.RESOLVING) {
                 _uiState.value = _uiState.value.copy(phase = PlaybackPhase.BUFFERING)
             } else if (state == Player.STATE_ENDED) {
+                if (_uiState.value.phase in listOf(PlaybackPhase.ERROR, PlaybackPhase.RESOLVING)) return
                 // Some containers retain a full-length header even when the samples end early.
                 // An early EOF must not be treated as successful completion of the recording.
                 val samples = renderedAudioEnd?.takeIf { it.generation == mediaGeneration }
@@ -360,9 +459,12 @@ class PlaybackCoordinator(
     }
 
     private fun rejectIncompleteStream(actualDurationMs: Long): Boolean {
+        if (rejectedGeneration == mediaGeneration) return true
         if (resolvedExpectedDurationMs <= 0 ||
             playerInstance?.currentMediaItem?.localConfiguration?.uri?.scheme !in listOf("http", "https")) return false
         val failure = AudioCompleteness.failure(resolvedExpectedDurationMs, actualDurationMs) ?: return false
+        rejectedGeneration = mediaGeneration
+        invalidateCachedUrlForTrack(_currentTrack.value, _uiState.value.requestedQuality)
         PlaybackDiagnostics.failed("IncompleteAudio")
         invalidateAudioCacheProbes()
         stallMonitorJob?.cancel()
@@ -422,6 +524,7 @@ class PlaybackCoordinator(
         val position = playerInstance?.currentPosition?.coerceAtLeast(0) ?: _currentPositionMs.value
         val quality = _uiState.value.requestedQuality
         _currentPositionMs.value = position
+        invalidateCachedUrlForTrack(track, quality)
         _uiState.value = _uiState.value.copy(phase = PlaybackPhase.RESOLVING, message = "播放连接中断，正在重新连接")
         recoveryJob?.cancel()
         recoveryJob = scope.launch {
@@ -442,11 +545,16 @@ class PlaybackCoordinator(
                         _currentPositionMs.value = player.currentPosition.coerceAtLeast(0L)
                         _durationMs.value = player.duration.coerceAtLeast(0L)
                         if (_currentPositionMs.value >= 1000) consecutiveFailures = 0
+                        val dur = _durationMs.value
+                        val pos = _currentPositionMs.value
+                        if ((dur > 25_000L && dur - pos in 1..25_000L) || (dur in 1..25_000L && pos > 1_000L)) {
+                            maybePreloadNextTrack()
+                        }
                     }
                 } catch (e: Exception) {
                     Log.w("PlaybackCoordinator", "Error updating progress ticker: ${e.message}")
                 }
-                delay(if (uiVisible) 500 else 1000)
+                delay(if (uiVisible) 200 else 1000)
             }
         }
 
@@ -467,6 +575,7 @@ class PlaybackCoordinator(
 
     fun setPlaybackMode(mode: PlaybackMode) {
         if (_playbackMode.value == mode) return
+        clearPreload()
         _playbackMode.value = mode
         playerInstance?.repeatMode = currentRepeatMode()
         if (mode == PlaybackMode.SHUFFLE) {
@@ -506,6 +615,8 @@ class PlaybackCoordinator(
     fun setQueueAndPlay(tracks: List<Track>, startIndex: Int = 0) {
         if (tracks.isEmpty()) { return }
         restoringJob?.cancel()
+        _restored.value = true
+        clearPreload()
         queueModel.replace(tracks, startIndex.coerceIn(tracks.indices))
         publishQueue()
         playTrack(queueModel.current!!.track)
@@ -522,6 +633,7 @@ class PlaybackCoordinator(
 
     fun playQueueItem(index: Int, position: Long = 0L, autoPlay: Boolean = true) {
         restoringJob?.cancel()
+        _restored.value = true
         val track = queueModel.select(index) ?: return
         publishQueue()
         playTrack(track, startPosition = position, autoPlay = autoPlay)
@@ -529,6 +641,7 @@ class PlaybackCoordinator(
 
     fun playNext(track: Track) {
         restoringJob?.cancel()
+        _restored.value = true
         queueModel.insert(track, if (queueModel.currentIndex >= 0) queueModel.currentIndex + 1 else queueModel.entries.size)
         publishQueue()
         persistQueue()
@@ -538,6 +651,7 @@ class PlaybackCoordinator(
 
     fun addTracksToQueue(tracks: List<Track>) {
         restoringJob?.cancel()
+        _restored.value = true
         if (tracks.isEmpty()) return
         queueModel.insertAll(tracks)
         publishQueue()
@@ -546,6 +660,8 @@ class PlaybackCoordinator(
 
     fun removeQueueItem(index: Int) {
         restoringJob?.cancel()
+        _restored.value = true
+        clearPreload()
         if (index !in _queue.value.indices) return
         val cur = _currentIndex.value
         queueModel.remove(index)
@@ -579,6 +695,8 @@ class PlaybackCoordinator(
         recoveryJob?.cancel()
         skipJob?.cancel()
         restoringJob?.cancel()
+        _restored.value = true
+        clearPreload()
         requestGeneration++
         mediaGeneration++
         _playRequested.value = false
@@ -600,6 +718,7 @@ class PlaybackCoordinator(
     }
 
     fun moveQueueItem(from: Int, to: Int) {
+        clearPreload()
         queueModel.move(from, to)
         publishQueue()
         persistQueue()
@@ -607,6 +726,7 @@ class PlaybackCoordinator(
 
     fun reorderQueue(order: List<Long>, expected: List<Long>): Boolean {
         if (!queueModel.reorder(order, expected)) return false
+        clearPreload()
         publishQueue()
         persistQueue()
         return true
@@ -619,6 +739,7 @@ class PlaybackCoordinator(
         return _currentTrack.value?.platform
     }
     fun retryAfterSourceChange(expectedEntryId: Long?) {
+        clearPreload()
         if (sourcePlatformForCurrent() == null) return
         val track = _currentTrack.value ?: return
         if (queueModel.current?.id != expectedEntryId) return
@@ -679,12 +800,17 @@ class PlaybackCoordinator(
 
     suspend fun clearPlaybackCache() {
         val track = _currentTrack.value
-        val position = player.currentPosition
-        val resume = player.playWhenReady
-        player.stop()
+        val snapshot = withContext(Dispatchers.Main) {
+            val pos = playerInstance?.currentPosition ?: _currentPositionMs.value
+            val resume = playerInstance?.playWhenReady ?: false
+            playerInstance?.stop()
+            pos to resume
+        }
         withContext(Dispatchers.IO) { AudioCacheManager.clear(context) }
         if (track != null) {
-            playTrack(track, startPosition = position, autoPlay = resume)
+            withContext(Dispatchers.Main) {
+                playTrack(track, startPosition = snapshot.first, autoPlay = snapshot.second)
+            }
         }
     }
 
@@ -696,6 +822,9 @@ class PlaybackCoordinator(
 
     fun pause() {
         stallMonitorJob?.cancel()
+        clearPreload()
+        serviceStartJob?.cancel()
+        serviceStartJob = null
         _playRequested.value = false
         requestJob?.cancel()
         requestGeneration++
@@ -709,10 +838,12 @@ class PlaybackCoordinator(
     }
 
     fun resume() {
+        playerInstance?.volume = 1f
         if (_uiState.value.phase == PlaybackPhase.RESOLVING) {
             val generation = requestGeneration
             _playRequested.value = true
-            scope.launch {
+            serviceStartJob?.cancel()
+            serviceStartJob = scope.launch {
                 try { ensurePlaybackService() }
                 catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
@@ -746,10 +877,12 @@ class PlaybackCoordinator(
     }
 
     fun seekTo(positionMs: Long) {
+        val duration = _durationMs.value
+        val clamped = if (duration > 0L) positionMs.coerceIn(0L, duration) else positionMs.coerceAtLeast(0L)
         PlaybackDiagnostics.seeking()
-        requestedStartPositionMs = positionMs
-        player.seekTo(positionMs)
-        _currentPositionMs.value = positionMs
+        requestedStartPositionMs = clamped
+        _currentPositionMs.value = clamped
+        playerInstance?.takeIf { it.playbackState != Player.STATE_IDLE }?.seekTo(clamped)
         saveSnapshot()
     }
 
@@ -797,6 +930,7 @@ class PlaybackCoordinator(
         recoveryJob?.cancel()
         requestGeneration++
         _playRequested.value = false
+        playerInstance?.volume = 1f
         playerInstance?.pause()
         _uiState.value = _uiState.value.copy(phase = PlaybackPhase.ERROR, message = "后台播放服务暂时无法启动，请打开应用后重试")
         saveSnapshot()
@@ -903,6 +1037,8 @@ class PlaybackCoordinator(
                 // Keep them inside the same error boundary as resolution and preparation.
                 val pendingInvalidation = cacheInvalidation
                 try { pendingInvalidation?.await() }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { Log.w("PlaybackCoordinator", "清理旧缓存失败，继续播放新歌曲", e) }
                 finally {
                     // Cancellation of this request must not release an unfinished cache writer.
                     if (cacheInvalidation === pendingInvalidation && pendingInvalidation?.isCompleted == true)
@@ -910,6 +1046,7 @@ class PlaybackCoordinator(
                 }
                 player.stop()
                 player.playWhenReady = false
+                player.volume = 1f
                 var stageStart = SystemClock.elapsedRealtime()
                 if (_playRequested.value) ensurePlaybackService()
                 PlaybackDiagnostics.stage("service", SystemClock.elapsedRealtime() - stageStart)
@@ -919,8 +1056,30 @@ class PlaybackCoordinator(
                 ensureActive()
                 if (generation != requestGeneration) return@launch
                 applyCanonicalTracks(mapping)
-                val mediaUri = try {
-                    resolveTrackMediaUri(mapping.getValue(track.id), generation, requestedQuality)
+                val canonicalTrack = mapping.getValue(track.id)
+                val currentEntryId = queueModel.current?.id
+                val cachedPreload = if (!recovering && currentEntryId != null) {
+                    preResolved?.takeIf {
+                        it.entryId == currentEntryId &&
+                            it.trackId == canonicalTrack.id &&
+                            it.requestedQuality == requestedQuality &&
+                            SystemClock.elapsedRealtime() - it.resolvedAtMs < 4 * 60_000L
+                    }
+                } else null
+                val mediaUri = if (cachedPreload != null) {
+                    preResolved = null
+                    val m = cachedPreload.media
+                    resolvedAudioInfo = m.audioInfo
+                    resolvedAssetId = m.assetId
+                    resolvedCacheKey = m.cacheKey
+                    resolvedExpectedDurationMs = m.expectedDurationMs
+                    if (m.resolvedQuality != null) {
+                        _uiState.value = _uiState.value.copy(requestedQuality = m.resolvedQuality)
+                    }
+                    playerInstance?.repeatMode = currentRepeatMode()
+                    m.uri
+                } else try {
+                    resolveTrackMediaUri(canonicalTrack, generation, requestedQuality, bypassCache = recovering)
                 } catch (e: TimeoutCancellationException) {
                     ensureActive()
                     throw IllegalStateException("音源请求超时，请重试或更换音源", e)
@@ -984,7 +1143,59 @@ class PlaybackCoordinator(
         }
     }
 
-    private suspend fun resolveTrackMediaUri(track: Track, generation: Long, requestedQuality: String?): Uri = withContext(Dispatchers.IO) {
+    private fun maybePreloadNextTrack() {
+        if (stopAfterCurrentTrack || _playbackMode.value == PlaybackMode.SINGLE_LOOP || !_isPlaying.value) return
+        if (preloadJob?.isActive == true) return
+        val nextIndex = queueModel.peekNext(_playbackMode.value) ?: return
+        val nextEntry = queueModel.entries.getOrNull(nextIndex) ?: return
+        if (nextEntry.id == queueModel.current?.id) return
+        val existing = preResolved
+        if (existing != null && existing.entryId == nextEntry.id &&
+            SystemClock.elapsedRealtime() - existing.resolvedAtMs < 4 * 60_000L) return
+        val entryId = nextEntry.id
+        val track = nextEntry.track
+        preloadJob = scope.launch(Dispatchers.IO) {
+            try {
+                val resolved = resolveMediaSilent(track, requestedQuality = null, bypassCache = false)
+                preResolved = PreResolvedTrack(
+                    entryId = entryId,
+                    trackId = track.id,
+                    requestedQuality = null,
+                    media = resolved,
+                    resolvedAtMs = SystemClock.elapsedRealtime()
+                )
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Lookahead preload is best-effort; never interrupt active playback. */ }
+        }
+    }
+
+    private suspend fun resolveTrackMediaUri(
+        track: Track,
+        generation: Long,
+        requestedQuality: String?,
+        bypassCache: Boolean = false
+    ): Uri = withContext(Dispatchers.IO) {
+        val resolved = resolveMediaSilent(track, requestedQuality, bypassCache)
+        withContext(Dispatchers.Main) {
+            if (generation == requestGeneration) {
+                if (resolved.resolvedQuality != null) {
+                    _uiState.value = _uiState.value.copy(requestedQuality = resolved.resolvedQuality)
+                }
+                resolvedAudioInfo = resolved.audioInfo
+                resolvedAssetId = resolved.assetId
+                resolvedCacheKey = resolved.cacheKey
+                resolvedExpectedDurationMs = resolved.expectedDurationMs
+                playerInstance?.repeatMode = currentRepeatMode()
+            }
+        }
+        resolved.uri
+    }
+
+    private suspend fun resolveMediaSilent(
+        track: Track,
+        requestedQuality: String?,
+        bypassCache: Boolean
+    ): ResolvedMedia = withContext(Dispatchers.IO) {
         val ref = database.onlineRefDao().getByTrackId(track.id)
         val platform = ref?.platform ?: track.platform
             ?: if (track.id.startsWith("online_wy_")) "wy" else if (track.id.startsWith("online_tx_")) "tx" else null
@@ -993,16 +1204,27 @@ class PlaybackCoordinator(
         // Old downloads may have overwritten the track's duration with a preview's duration.
         // The catalog metadata still identifies the expected length of the original recording.
         val metadata = ref?.platformMetadataJson?.takeUnless { it.isBlank() || it == "{}" } ?: track.platformMetadataJson
-        val expectedDuration = if (platform == "tx")
-            AudioCompleteness.expectedDurationMs(platform, metadata, track.durationMs) else 0L
+        val expectedDuration = if (platform in setOf("tx", "wy"))
+            AudioCompleteness.expectedDurationMs(platform!!, metadata, track.durationMs) else 0L
         // 1. Check local asset
+        val packetStamps = context.getSharedPreferences("verified_qq_audio_stamps", Context.MODE_PRIVATE)
         val assets = localAssetDao.getAssetsForTrack(track.id)
         for (asset in rankAssets(assets, requestedQuality)) {
             val uri = Uri.parse(asset.uri)
             val access = checkAssetAccess(context, uri)
             if (!access.available) { localAssetDao.updateAvailability(asset.id, false, access.reason); continue }
             val checkDownloadedQq = platform == "tx" && asset.sourceType == "DOWNLOADED" && expectedDuration > 0
-            val inspected = if (checkDownloadedQq) try { AndroidAudioProbe.inspect(context, uri, validatePackets = true) }
+            val fileStamp = if (checkDownloadedQq) runCatching {
+                val statSize = context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+                val modified = context.contentResolver.query(uri, arrayOf(android.provider.MediaStore.MediaColumns.DATE_MODIFIED), null, null, null)?.use {
+                    if (it.moveToFirst()) it.getLong(0) else -1L
+                } ?: -1L
+                if (statSize > 0 && modified >= 0) "$statSize:$modified:$expectedDuration" else null
+            }.getOrNull() else null
+            val alreadyVerified = fileStamp != null && packetStamps.getString(asset.uri, null) == fileStamp
+            val inspected = if (checkDownloadedQq && !alreadyVerified) try {
+                AndroidAudioProbe.inspect(context, uri, validatePackets = true)
+            }
                 catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     localAssetDao.updateAvailability(asset.id, false, "下载音频不完整或无法读取，请重新下载")
@@ -1016,40 +1238,40 @@ class PlaybackCoordinator(
                     requestIncompleteDownloadRepair(track.id, asset.id)
                     continue
                 }
+                if (fileStamp != null) packetStamps.edit().putString(asset.uri, fileStamp).apply()
             }
             val info = inspected?.info ?: AudioInfo.decode(asset.audioInfoJson) ?: try { AndroidAudioProbe.inspect(context, uri).info }
                 catch (e: CancellationException) { throw e }
                 catch (e: Exception) { localAssetDao.updateAvailability(asset.id, false, "音频信息无法读取"); continue }
             if (info.qualityFailure(requestedQuality) != null) continue
             localAssetDao.updateAudioInfo(asset.id, info.encode())
-            withContext(Dispatchers.Main) {
-                if (generation == requestGeneration) { resolvedAudioInfo = info; resolvedAssetId = asset.id }
-            }
-            return@withContext uri
+            return@withContext ResolvedMedia(
+                uri = uri,
+                cacheKey = null,
+                expectedDurationMs = 0L,
+                audioInfo = info,
+                assetId = asset.id,
+                resolvedQuality = null
+            )
         }
 
         // 2. Check online ref and resolve
         if (platform != null && songId.isNotBlank()) {
-            try {
-                val quality = requestedQuality ?: userPreferences.defaultOnlineQuality.first().value
-                withContext(Dispatchers.Main) {
-                    if (generation == requestGeneration) _uiState.value = _uiState.value.copy(requestedQuality = quality)
-                }
-                var stageStart = SystemClock.elapsedRealtime()
-                val resource = sourceManager.resolveMusicResource(platform, songId, quality, track.title, track.artist)
-                PlaybackDiagnostics.stage("resolve", SystemClock.elapsedRealtime() - stageStart)
-                stageStart = SystemClock.elapsedRealtime()
-                val key = resolveAudioCacheKey(sourceManager.audioClient(), resource, platform, songId, quality, context)
-                PlaybackDiagnostics.stage("cacheValidation", SystemClock.elapsedRealtime() - stageStart)
-                withContext(Dispatchers.Main) {
-                    if (generation == requestGeneration) {
-                        resolvedCacheKey = key
-                        resolvedExpectedDurationMs = expectedDuration
-                        playerInstance?.repeatMode = currentRepeatMode()
-                    }
-                }
-                return@withContext Uri.parse(resource.url)
-            } catch (e: Exception) { throw e }
+            val quality = requestedQuality ?: userPreferences.defaultOnlineQuality.first().value
+            var stageStart = SystemClock.elapsedRealtime()
+            val resource = sourceManager.resolveMusicResource(platform, songId, quality, track.title, track.artist, bypassCache = bypassCache)
+            PlaybackDiagnostics.stage("resolve", SystemClock.elapsedRealtime() - stageStart)
+            stageStart = SystemClock.elapsedRealtime()
+            val key = resolveAudioCacheKey(sourceManager.audioClient(), resource, platform, songId, quality, context)
+            PlaybackDiagnostics.stage("cacheValidation", SystemClock.elapsedRealtime() - stageStart)
+            return@withContext ResolvedMedia(
+                uri = Uri.parse(resource.url),
+                cacheKey = key,
+                expectedDurationMs = expectedDuration,
+                audioInfo = null,
+                assetId = null,
+                resolvedQuality = quality
+            )
         }
 
         // Fallback to track localUri if present
@@ -1075,8 +1297,13 @@ class PlaybackCoordinator(
     fun setSleepTimer(minutes: Int) {
         setSleepTimerDuration(minutes.coerceAtLeast(0) * 60_000L)
     }
+    fun extendSleepTimer(extraMinutes: Int) {
+        val current = _sleepTimerRemainingMs.value ?: 0L
+        setSleepTimerDuration(current + extraMinutes.coerceAtLeast(1) * 60_000L)
+    }
     internal fun setSleepTimerDuration(totalMs: Long) {
         sleepTimerJob?.cancel()
+        playerInstance?.volume = 1f
         if (totalMs <= 0) {
             _sleepTimerRemainingMs.value = null
             return
@@ -1084,14 +1311,22 @@ class PlaybackCoordinator(
 
         sleepTimerJob = scope.launch {
             val deadline = SystemClock.elapsedRealtime() + totalMs
+            val fadeWindowMs = if (totalMs >= 4_000L) 3_000L else 0L
             var remaining = totalMs
             while (remaining > 0) {
                 _sleepTimerRemainingMs.value = remaining
-                delay(1000)
+                if (fadeWindowMs > 0L && remaining <= fadeWindowMs) {
+                    val vol = (remaining.toFloat() / fadeWindowMs).coerceIn(0f, 1f)
+                    playerInstance?.volume = vol
+                    delay(minOf(150L, remaining))
+                } else {
+                    delay(minOf(1000L, remaining))
+                }
                 remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0)
             }
             _sleepTimerRemainingMs.value = null
             pause()
+            playerInstance?.volume = 1f
         }
     }
 
@@ -1099,11 +1334,13 @@ class PlaybackCoordinator(
         sleepTimerJob?.cancel()
         _sleepTimerRemainingMs.value = null
         stopAfterCurrentTrack = false
+        playerInstance?.volume = 1f
     }
 
     fun playQueueItemFromUi(index: Int) = playQueueItem(index)
 
     private fun saveSnapshot() {
+        if (!_restored.value) return
         enqueueWrite(WriteRequest(queueModel.snapshot(), _currentPositionMs.value, _playbackMode.value))
     }
 
@@ -1235,6 +1472,9 @@ class PlaybackCoordinator(
 
     private fun releasePlaybackState() {
         stallMonitorJob?.cancel()
+        clearPreload()
+        serviceStartJob?.cancel()
+        serviceStartJob = null
         serviceStart?.cancel(CancellationException("Playback service destroyed"))
         serviceStart = null
         sleepTimerJob?.cancel()
@@ -1252,6 +1492,7 @@ class PlaybackCoordinator(
             current.removeListener(playerListener)
             current.release()
         }
+        audioEffects.release()
         playerInstance = null
         _isPlaying.value = false
         progressTickerJob?.cancel()

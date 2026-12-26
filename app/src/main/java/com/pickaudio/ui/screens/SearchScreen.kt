@@ -3,6 +3,7 @@ package com.pickaudio.ui.screens
 import androidx.compose.ui.res.stringResource
 
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -84,15 +85,17 @@ fun SearchScreen(
         val id = onlineIds[item.platform to item.songId] ?: track.id
         return track.copy(id = id, isFavorite = id in favoriteIds, isInLibrary = id in libraryIdSet)
     }
-    val allTracks = searchStateManager.visibleResults.map(::canonical)
-    val selected = allTracks.filter { it.id in selectedIds }
+    val allTracks = remember(searchStateManager.visibleResults, onlineIds, favoriteIds, libraryIdSet) {
+        searchStateManager.visibleResults.map(::canonical)
+    }
+    val selected = remember(allTracks, selectedIds) { allTracks.filter { it.id in selectedIds } }
     fun select(id: String) { selecting = true; selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id }
     fun search(keyword: String) {
         if (keyword.isBlank()) return
         selectedIds = emptySet(); selecting = false
         keyboard?.hide()
         searchStateManager.submit(keyword)
-        scope.launch { listOf(allResultsState, qqResultsState, netEaseResultsState).forEach { it.scrollToItem(0) } }
+        scope.launch { runCatching { resultsListState.scrollToItem(0) } }
         scope.launch { userPreferences.addSearchHistory(keyword.trim()) }
     }
     fun message(text: String) { scope.launch { snack.showSnackbar(text) } }
@@ -115,12 +118,12 @@ fun SearchScreen(
     Scaffold(topBar = {
         TopAppBar(title = { Text(stringResource(com.pickaudio.R.string.ui_searchscreen_001), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis) },
             colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background), actions = {
-            TextButton(onClick = { selecting = !selecting; selectedIds = emptySet() }) { Text(if (selecting) "完成" else "多选") }
+            TextButton(enabled = selecting || allTracks.isNotEmpty(), onClick = { selecting = !selecting; selectedIds = emptySet() }) { Text(if (selecting) "完成" else "多选") }
             IconButton(onClick = onNavigateToDownload) { Icon(Icons.Default.Download, contentDescription = stringResource(com.pickaudio.R.string.ui_libraryscreen_019)) }
             IconButton(onClick = onNavigateToSourceManager) { Icon(Icons.Default.Tune, contentDescription = stringResource(com.pickaudio.R.string.ui_searchscreen_009)) }
         })
     }, snackbarHost = { SnackbarHost(snack) }, modifier = modifier.fillMaxSize()) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding)) {
+        Column(Modifier.fillMaxSize().padding(padding).imePadding()) {
             MusicSearchField(searchStateManager.query, { searchStateManager.query = it },
                 stringResource(com.pickaudio.R.string.ui_searchscreen_002),
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
@@ -158,7 +161,11 @@ fun SearchScreen(
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 history.forEach { value ->
                                     InputChip(false, onClick = { search(value) }, label = { Text(value) }, trailingIcon = {
-                                        IconButton(onClick = { scope.launch { userPreferences.removeSearchHistory(value) } }, modifier = Modifier.size(48.dp)) { Icon(Icons.Default.Close, stringResource(com.pickaudio.R.string.ui_searchscreen_010), modifier = Modifier.size(16.dp)) }
+                                        Icon(
+                                            Icons.Default.Close,
+                                            contentDescription = stringResource(com.pickaudio.R.string.ui_searchscreen_010),
+                                            modifier = Modifier.size(18.dp).clickable { scope.launch { userPreferences.removeSearchHistory(value) } }
+                                        )
                                     })
                                 }
                             }
@@ -195,7 +202,7 @@ fun SearchScreen(
                         Column(Modifier.fillMaxWidth().padding(16.dp)) {
                             if (searchStateManager.selectedPlatform == Platform.ALL && state.items.size > 5)
                                 TextButton(onClick = { switchPlatform(Platform.fromId(platform)) }) {
-                                    Text("查看${Platform.fromId(platform).displayName}全部 ${state.items.size} 首")
+                                    Text("查看${Platform.fromId(platform).displayName}全部 ${state.items.size} 首（当前显示前 5 首）")
                                 }
                             if (state.loading) { LinearProgressIndicator(Modifier.fillMaxWidth()); Text("正在加载${Platform.fromId(platform).displayName}…") }
                             else if (state.error != null) {

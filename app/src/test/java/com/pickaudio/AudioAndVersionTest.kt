@@ -45,6 +45,19 @@ class AudioAndVersionTest {
         assertEquals("wav", AudioFormatProbe.detect("RIFF0000WAVE".toByteArray())!!.extension)
         assertEquals("ogg", AudioFormatProbe.detect("OggS".toByteArray())!!.extension)
     }
+    @Test fun id3WrappedFlacIsDetectedAsLosslessFlac() {
+        val flac = ByteArray(42)
+        "fLaC".toByteArray().copyInto(flac)
+        flac[7] = 34
+        flac[21] = (15 shl 4).toByte()
+        val id3Header = byteArrayOf('I'.code.toByte(), 'D'.code.toByte(), '3'.code.toByte(), 3, 0, 0, 0, 0, 0, 10)
+        val tagPayload = ByteArray(10) { 0x41 }
+        val combined = id3Header + tagPayload + flac
+        val format = AudioFormatProbe.detect(combined)!!
+        assertEquals("flac", format.extension)
+        assertEquals(true, format.lossless)
+        assertEquals(16, format.bitDepth)
+    }
     @Test fun resumingRequiresTheSameCompleteResource() {
         assertTrue(ResumePolicy.canResume(500, "v1", 206, "bytes 500-999/1000", "v1"))
         assertFalse(ResumePolicy.canResume(500, "v1", 200, null, "v1"))

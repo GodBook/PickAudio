@@ -13,6 +13,45 @@ class LyricParserTest {
         assertEquals("同一句", parsed[1].text)
     }
 
+    @Test fun colonMillisMetadataTagsAndHtmlEntitiesAreHandled() {
+        val lrc = """
+            [ti:Song Title]
+            [ar:Artist Name]
+            [al:Album Name]
+            [00:12:34]Don&apos;t say &quot;bye&quot; &amp; wait
+            [00:15.12345]Long fraction
+        """.trimIndent()
+        val parsed = LyricParser.parse(lrc)
+        assertEquals(2, parsed.size)
+        assertEquals(12340L, parsed[0].timeMs)
+        assertEquals("Don't say \"bye\" & wait", parsed[0].text)
+        assertEquals(15123L, parsed[1].timeMs)
+        assertEquals("Long fraction", parsed[1].text)
+    }
+
+    @Test fun parsesYrcWordByWordEnhancedLrcAndRomaji() {
+        val yrc = """
+            {"t":0,"c":[{"tx":"meta"}]}
+            [1000,2000](1000,500,0)Hel(1500,500,0)lo (2000,1000,0)world
+        """.trimIndent()
+        val roma = "[00:01.00]ha lo wa ru do"
+        val trans = "[00:01.10]你好世界"
+        val parsedYrc = LyricParser.parse("", trans, roma, yrc)
+        assertEquals(1, parsedYrc.size)
+        assertEquals("Hello world", parsedYrc[0].text)
+        assertEquals(3, parsedYrc[0].words.size)
+        assertEquals(1500L, parsedYrc[0].words[1].startMs)
+        assertEquals("你好世界", parsedYrc[0].translation)
+        assertEquals("ha lo wa ru do", parsedYrc[0].romaji)
+
+        val elrc = "[00:02.00]<00:02.00>A<00:02.50>B<00:03.00>C"
+        val parsedElrc = LyricParser.parse(elrc)
+        assertEquals(1, parsedElrc.size)
+        assertEquals("ABC", parsedElrc[0].text)
+        assertEquals(3, parsedElrc[0].words.size)
+        assertEquals(500L, parsedElrc[0].words[0].durationMs)
+    }
+
     @Test
     fun testParseStandardLrc() {
         val lrc = """

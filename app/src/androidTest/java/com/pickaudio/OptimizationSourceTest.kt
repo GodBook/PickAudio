@@ -130,4 +130,75 @@ class OptimizationSourceTest {
             }
         } finally { db.close() }
     }
+
+    @Test fun lxV2Base64TwoArgRequestThreeArgJsonCallbackAndSendPromiseWork() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, PickAudioDatabase::class.java).build()
+        try {
+            MockWebServer().use { server ->
+                server.enqueue(MockResponse().setBody("""{"url":"https://example.com/lxv2.mp3"}""").setHeader("Content-Type", "application/json"))
+                LxSourceManager(context, db, NetworkPolicy(setOf("localhost", "127.0.0.1"))).use { manager ->
+                    val code = """
+                        /*! @name LXv2Compat */
+                        lx.on(lx.EVENT_NAMES.request, () => new Promise((resolve, reject) => {
+                            const encoded = lx.utils.buffer.bufToString(lx.utils.buffer.from('hello:拾音', 'utf8'), 'base64');
+                            const decoded = lx.utils.buffer.bufToString(lx.utils.buffer.from(encoded, 'base64'), 'utf8');
+                            if (decoded !== 'hello:拾音') return reject(new Error('base64 mismatch: ' + decoded));
+                            if (lx.currentScriptInfo.name !== 'LXv2Compat') return reject(new Error('scriptInfo missing'));
+                            const cancel = lx.request('${server.url("/json")}', (err, resp, body) => {
+                                if (err) return reject(err);
+                                if (!body || body.url !== 'https://example.com/lxv2.mp3') return reject(new Error('3rd body arg missing'));
+                                if (!resp.body || resp.body.url !== body.url) return reject(new Error('resp.body mismatch'));
+                                resolve(body.url);
+                            });
+                            if (typeof cancel !== 'function') reject(new Error('cancel function missing'));
+                        }));
+                        const p = lx.send(lx.EVENT_NAMES.inited, {status:true,sources:{wy:{name:'LXv2',actions:['musicUrl'],qualitys:['128k']}}});
+                        if (!p || typeof p.then !== 'function') throw new Error('lx.send must return Promise');
+                    """.trimIndent()
+                    val source = manager.importSourceFromCode(code)
+                    manager.selectSourceForPlatform("wy", source.id)
+                    assertEquals("https://example.com/lxv2.mp3", withTimeout(5000) { manager.resolveMusicUrl("wy", "1") })
+                }
+            }
+        } finally { db.close() }
+    }
+
+    @Test fun urlCacheAndWarmQuickJsPoolReuseInitializedEngineAndRespectInvalidation() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, PickAudioDatabase::class.java).build()
+        try {
+            MockWebServer().use { server ->
+                server.enqueue(MockResponse().setBody("https://example.com/pooled-1"))
+                server.enqueue(MockResponse().setBody("https://example.com/pooled-2"))
+                server.enqueue(MockResponse().setBody("https://example.com/pooled-3"))
+                LxSourceManager(context, db, NetworkPolicy(setOf("localhost", "127.0.0.1"))).use { manager ->
+                    val code = """
+                        globalThis.__initCount = (globalThis.__initCount || 0) + 1;
+                        lx.on(lx.EVENT_NAMES.request, (req) => new Promise((resolve, reject) => {
+                            if (globalThis.__initCount !== 1) return reject(new Error('unexpected initCount=' + globalThis.__initCount));
+                            globalThis.__callCount = (globalThis.__callCount || 0) + 1;
+                            lx.request('${server.url("/resolve")}?song=' + req.info.musicInfo.songmid + '&c=' + globalThis.__callCount, (err, resp, body) => {
+                                if (err) return reject(err);
+                                resolve(body);
+                            });
+                        }));
+                        lx.send(lx.EVENT_NAMES.inited, {status:true,sources:{wy:{name:'PoolTest',actions:['musicUrl'],qualitys:['128k']}}});
+                    """.trimIndent()
+                    val source = manager.importSourceFromCode(code)
+                    manager.selectSourceForPlatform("wy", source.id)
+                    // 1st resolve populates URL cache & parks warm engine
+                    assertEquals("https://example.com/pooled-1", manager.resolveMusicUrl("wy", "song-a"))
+                    // 2nd resolve hits URL cache (still only 1 HTTP request)
+                    assertEquals("https://example.com/pooled-1", manager.resolveMusicUrl("wy", "song-a"))
+                    assertEquals(1, server.requestCount)
+                    // Different song reuses warm engine (initCount stays 1) and hits server (2nd request)
+                    assertEquals("https://example.com/pooled-2", manager.resolveMusicUrl("wy", "song-b"))
+                    assertEquals(2, server.requestCount)
+                    // Invalidating song-a forces a fresh request on the warm engine (3rd request)
+                    manager.invalidateCachedUrl("wy", "song-a", "128k")
+                    assertEquals("https://example.com/pooled-3", manager.resolveMusicUrl("wy", "song-a"))
+                    assertEquals(3, server.requestCount)
+                }
+            }
+        } finally { db.close() }
+    }
 }

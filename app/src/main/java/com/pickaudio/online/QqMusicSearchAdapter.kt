@@ -49,16 +49,18 @@ object QqMusicSearchAdapter {
             val songmid = s.get("songmid")?.asString ?: continue
             val songname = s.get("songname")?.asString ?: "未知歌曲"
             val singers = mutableListOf<String>()
-            s.getAsJsonArray("singer")?.forEach {
-                singers.add(it.asJsonObject.get("name").asString)
+            s.getAsJsonArray("singer")?.forEach { item ->
+                val singer = item.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("name")?.takeUnless { it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
+                if (singer != null) singers.add(singer)
             }
             val singerName = if (singers.isEmpty()) "未知歌手" else singers.joinToString(", ")
-            val albumname = s.get("albumname")?.asString ?: "未知专辑"
-            val albummid = s.get("albummid")?.asString
-            val durationSec = s.get("interval")?.asLong ?: 0L
+            val albumname = s.get("albumname")?.takeUnless { it.isJsonNull }?.asString ?: "未知专辑"
+            val albummid = s.get("albummid")?.takeUnless { it.isJsonNull }?.asString
+            val durationSec = s.get("interval")?.takeUnless { it.isJsonNull }?.asLong ?: 0L
 
             val coverUrl = if (!albummid.isNullOrEmpty()) {
-                "https://y.qq.com/music/photo_new/T002R300x300M000${albummid}.jpg"
+                "https://y.qq.com/music/photo_new/T002R500x500M000${albummid}.jpg"
             } else null
 
             result.add(

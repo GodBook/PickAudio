@@ -13,6 +13,12 @@ internal fun isRecoverableStreamError(error: PlaybackException): Boolean = when 
             .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
         isRecoverableHttpStatus(response?.responseCode)
     }
+    PlaybackException.ERROR_CODE_IO_UNSPECIFIED -> generateSequence(error.cause) { it.cause }.any { cause ->
+        cause is java.io.EOFException ||
+            cause is java.net.SocketException ||
+            cause is java.net.SocketTimeoutException ||
+            cause is java.io.InterruptedIOException
+    }
     else -> false
 }
 

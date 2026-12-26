@@ -5,8 +5,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -16,13 +22,20 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.semantics
@@ -32,8 +45,11 @@ import coil.compose.AsyncImage
 import com.pickaudio.PickAudioApplication
 import com.pickaudio.data.model.*
 import com.pickaudio.data.repository.LoadedLyrics
+import com.pickaudio.online.LyricLine
+import com.pickaudio.online.LyricParser
 import com.pickaudio.playback.PlaybackCoordinator
 import com.pickaudio.ui.components.*
+import com.pickaudio.ui.theme.rememberCoverAmbientColor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
@@ -59,12 +75,15 @@ fun PlayerScreen(
     val savedLyricSize by app.userPreferences.lyricFontSize.collectAsStateWithLifecycle(initialValue = 18)
     var lyricSize by remember(savedLyricSize) { mutableIntStateOf(savedLyricSize) }
     val translation by app.userPreferences.showLyricTranslation.collectAsStateWithLifecycle(initialValue = true)
+    val showRomaji by app.userPreferences.showLyricRomaji.collectAsStateWithLifecycle(initialValue = true)
+    val playbackSpeed by coordinator.playbackSpeed.collectAsStateWithLifecycle()
     val defaultQuality by app.userPreferences.defaultOnlineQuality.collectAsStateWithLifecycle(initialValue = Quality.Q128K)
     val libraryIds by app.libraryRepository.libraryTrackIds.collectAsStateWithLifecycle(initialValue = emptyList())
     var lyricsActive by remember { mutableStateOf(false) }
     androidx.activity.compose.BackHandler(enabled = lyricsActive) { lyricsActive = false }
     var showQueue by remember { mutableStateOf(false) }
     var showTimer by remember { mutableStateOf(false) }
+    var showEffects by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var weightTrack by remember { mutableStateOf<Track?>(null) }
     var showQuality by remember { mutableStateOf(false) }
@@ -76,7 +95,7 @@ fun PlayerScreen(
     var lyricError by remember(track?.id) { mutableStateOf<String?>(null) }
     var retryLyrics by remember(track?.id) { mutableIntStateOf(0) }
     var loadedLyricRevision by remember(track?.id) { mutableIntStateOf(-1) }
-    var pendingLyricTrackId by remember { mutableStateOf<String?>(null) }
+    var pendingLyricTrackId by rememberSaveable { mutableStateOf<String?>(null) }
     val snack = remember { SnackbarHostState() }
     val lrcPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val id = pendingLyricTrackId
@@ -102,8 +121,8 @@ fun PlayerScreen(
     val relinkFile = rememberRelinkFileAction(app.libraryRepository,
         { scope.launch { snack.showSnackbar("文件已关联，可点击播放") } },
         { message -> scope.launch { snack.showSnackbar(message) } })
-    LaunchedEffect(track?.id, retryLyrics, lyricsActive) {
-        if (!lyricsActive || loadedLyricRevision == retryLyrics) return@LaunchedEffect
+    LaunchedEffect(track?.id, retryLyrics) {
+        if (loadedLyricRevision == retryLyrics && retryLyrics == 0) return@LaunchedEffect
         val song = track ?: return@LaunchedEffect
         lyricLoading = true; lyricError = null
         try { lyricData = app.lyricRepository.load(song, refresh = retryLyrics > 0); loadedLyricRevision = retryLyrics }
@@ -112,10 +131,51 @@ fun PlayerScreen(
         finally { lyricLoading = false }
     }
     val song = track ?: return
-    val inLibrary = song.id in libraryIds
-    Scaffold(topBar = {
-        TopAppBar(title = { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_001), style = MaterialTheme.typography.titleMedium) },
-            colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+    val libraryIdSet = remember(libraryIds) { libraryIds.toSet() }
+    val inLibrary = song.id in libraryIdSet
+    val ambient by rememberCoverAmbientColor(song.coverUri, MaterialTheme.colorScheme.primary)
+    val darkSurface = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val density = LocalDensity.current
+    val collapseThresholdPx = with(density) { 120.dp.toPx() }
+    val skipThresholdPx = with(density) { 72.dp.toPx() }
+    var collapseDragY by remember { mutableFloatStateOf(0f) }
+    val animatedCollapseY by animateFloatAsState(collapseDragY, spring(), label = "player_collapse_y")
+    var coverDragX by remember(song.id) { mutableFloatStateOf(0f) }
+    val animatedCoverX by animateFloatAsState(coverDragX, spring(), label = "cover_swipe_x")
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .graphicsLayer { translationY = animatedCollapseY.coerceAtLeast(0f) }
+            .background(
+                Brush.verticalGradient(
+                    colorStops = arrayOf(
+                        0.0f to ambient.copy(alpha = if (darkSurface) 0.34f else 0.16f),
+                        0.55f to MaterialTheme.colorScheme.background,
+                        1.0f to MaterialTheme.colorScheme.background
+                    )
+                )
+            )
+    ) {
+    Scaffold(
+        containerColor = Color.Transparent,
+        topBar = {
+        TopAppBar(
+            modifier = Modifier.pointerInput(Unit) {
+                detectVerticalDragGestures(
+                    onDragEnd = {
+                        if (collapseDragY > collapseThresholdPx) onCollapse()
+                        collapseDragY = 0f
+                    },
+                    onDragCancel = { collapseDragY = 0f }
+                ) { change, dragAmount ->
+                    if (collapseDragY > 0f || dragAmount > 0f) {
+                        change.consume()
+                        collapseDragY = (collapseDragY + dragAmount).coerceAtLeast(0f)
+                    }
+                }
+            },
+            title = { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_001), style = MaterialTheme.typography.titleMedium) },
+            colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
             navigationIcon = { IconButton(onClick = onCollapse) { Icon(Icons.Default.KeyboardArrowDown, stringResource(com.pickaudio.R.string.ui_playerscreen_018)) } },
             actions = {
                 IconButton(onClick = { showTimer = true }) { Icon(Icons.Default.Timer, stringResource(com.pickaudio.R.string.ui_playerscreen_019), tint = if (sleep != null || coordinator.stopAfterCurrentTrack) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -129,68 +189,135 @@ fun PlayerScreen(
                         DropdownMenuItem(text = { Text(stringResource(com.pickaudio.R.string.action_add_playlist)) }, onClick = { menu = false; playlistTracks = listOf(song) })
                         if (song.platform != null) DropdownMenuItem(text = { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_002)) }, onClick = { menu = false; downloadTracks = listOf(song) })
                         DropdownMenuItem(text = { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_003)) }, onClick = { menu = false; showQuality = true })
+                        DropdownMenuItem(text = { Text("音效与倍速") }, onClick = { menu = false; showEffects = true })
                         DropdownMenuItem(text = { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_004)) }, onClick = { menu = false; importLyrics() })
                         DropdownMenuItem(text = { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_005)) }, onClick = { menu = false; showLyricOptions = true })
                         DropdownMenuItem(text = { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_006)) }, onClick = { menu = false; onOpenSource() })
-                        PlaybackMode.entries.forEach { value ->
-                            DropdownMenuItem(text = { Text(value.displayName) }, onClick = { coordinator.setPlaybackMode(value); menu = false },
-                                trailingIcon = { if (mode == value) Icon(Icons.Default.Check, null) })
-                        }
                     }
                 }
             })
-    }, snackbarHost = { SnackbarHost(snack) }, modifier = modifier.fillMaxSize()) { padding ->
+    }, snackbarHost = { SnackbarHost(snack) }, modifier = Modifier.fillMaxSize()) { padding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(padding)) {
             val compact = maxHeight < 620.dp || LocalDensity.current.fontScale > 1.3f
-            val mediaHeight = if (compact) (maxHeight - 430.dp).coerceIn(120.dp, 180.dp) else (maxHeight - 460.dp).coerceIn(160.dp, 340.dp)
+            val immersiveLyrics = lyricsActive && !compact && state.phase !in listOf(PlaybackPhase.ERROR, PlaybackPhase.CHOOSE_VERSION)
+            val mediaHeight = when {
+                immersiveLyrics -> (maxHeight - 310.dp).coerceIn(220.dp, 540.dp)
+                compact -> (maxHeight - 430.dp).coerceIn(120.dp, 180.dp)
+                else -> (maxHeight - 460.dp).coerceIn(160.dp, 340.dp)
+            }
             Column(Modifier.fillMaxSize().padding(horizontal = 20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
               Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
-                TabRow(if (lyricsActive) 1 else 0, modifier = Modifier.widthIn(max = 220.dp).padding(bottom = 16.dp),
-                    containerColor = MaterialTheme.colorScheme.background) {
+                TabRow(if (lyricsActive) 1 else 0, modifier = Modifier.widthIn(max = 220.dp).padding(bottom = if (immersiveLyrics) 8.dp else 16.dp),
+                    containerColor = Color.Transparent) {
                     Tab(!lyricsActive, { lyricsActive = false }, text = { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_007)) })
                     Tab(lyricsActive, { lyricsActive = true }, text = { Text(stringResource(com.pickaudio.R.string.lyrics_title)) })
                 }
                 Box(Modifier.fillMaxWidth().height(mediaHeight).clip(RoundedCornerShape(16.dp)), contentAlignment = Alignment.Center) {
-                    if (lyricsActive) {
-                        when {
-                            lyricLoading -> Column(horizontalAlignment = Alignment.CenterHorizontally) { CircularProgressIndicator(); Text(stringResource(com.pickaudio.R.string.ui_playerscreen_008), Modifier.padding(12.dp)) }
-                            lyricError != null -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(lyricError!!, color = MaterialTheme.colorScheme.error)
-                                TextButton(onClick = { retryLyrics++ }) { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_009)) }
-                                TextButton(onClick = ::importLyrics) { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_010)) }
+                    Crossfade(targetState = lyricsActive, animationSpec = tween(220), label = "player_media") { showLyrics ->
+                        if (showLyrics) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                when {
+                                    lyricLoading -> Column(horizontalAlignment = Alignment.CenterHorizontally) { CircularProgressIndicator(); Text(stringResource(com.pickaudio.R.string.ui_playerscreen_008), Modifier.padding(12.dp)) }
+                                    lyricError != null -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text(lyricError!!, color = MaterialTheme.colorScheme.error)
+                                        TextButton(onClick = { retryLyrics++ }) { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_009)) }
+                                        TextButton(onClick = ::importLyrics) { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_010)) }
+                                    }
+                                    lyricData.lines.isEmpty() -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text(stringResource(com.pickaudio.R.string.ui_playerscreen_011))
+                                        TextButton(onClick = ::importLyrics) { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_010)) }
+                                        if (song.platform != null) TextButton(onClick = { retryLyrics++ }) { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_012)) }
+                                    }
+                                    else -> ConnectedSyncedLyricsView(lyricData.lines, coordinator, lyricData.offsetMs, coordinator::seekTo, { value ->
+                                        val bounded = value.coerceIn(-60000, 60000)
+                                        lyricData = lyricData.copy(offsetMs = bounded)
+                                        app.lyricRepository.scheduleOffset(song.id, bounded)
+                                    }, fontSizeSp = lyricSize, showTranslation = translation, showRomaji = showRomaji)
+                                }
                             }
-                            lyricData.lines.isEmpty() -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(stringResource(com.pickaudio.R.string.ui_playerscreen_011))
-                                TextButton(onClick = ::importLyrics) { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_010)) }
-                                if (song.platform != null) TextButton(onClick = { retryLyrics++ }) { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_012)) }
+                        } else {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Box(
+                                    Modifier
+                                        .size(mediaHeight)
+                                        .graphicsLayer { translationX = animatedCoverX.coerceIn(-96f, 96f) }
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                        .pointerInput(song.id) {
+                                            detectHorizontalDragGestures(
+                                                onDragEnd = {
+                                                    when {
+                                                        coverDragX < -skipThresholdPx -> coordinator.next()
+                                                        coverDragX > skipThresholdPx -> coordinator.previous()
+                                                    }
+                                                    coverDragX = 0f
+                                                },
+                                                onDragCancel = { coverDragX = 0f }
+                                            ) { change, dragAmount ->
+                                                change.consume()
+                                                coverDragX += dragAmount
+                                            }
+                                        }
+                                        .pointerInput(Unit) {
+                                            detectVerticalDragGestures(
+                                                onDragEnd = {
+                                                    if (collapseDragY > collapseThresholdPx) onCollapse()
+                                                    collapseDragY = 0f
+                                                },
+                                                onDragCancel = { collapseDragY = 0f }
+                                            ) { change, dragAmount ->
+                                                if (collapseDragY > 0f || dragAmount > 0f) {
+                                                    change.consume()
+                                                    collapseDragY = (collapseDragY + dragAmount).coerceAtLeast(0f)
+                                                }
+                                            }
+                                        }
+                                        .clickable { lyricsActive = true },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (!song.coverUri.isNullOrBlank()) AsyncImage(song.coverUri, song.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                    else Icon(Icons.Default.MusicNote, null, modifier = Modifier.size(80.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
-                             else -> ConnectedSyncedLyricsView(lyricData.lines, coordinator, lyricData.offsetMs, coordinator::seekTo, { value ->
-                                val bounded = value.coerceIn(-60000, 60000)
-                                lyricData = lyricData.copy(offsetMs = bounded)
-                                app.lyricRepository.scheduleOffset(song.id, bounded)
-                            }, fontSizeSp = lyricSize, showTranslation = translation)
-                        }
-                    } else {
-                        Box(Modifier.size(mediaHeight).clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceVariant).clickable { lyricsActive = true }, contentAlignment = Alignment.Center) {
-                            if (!song.coverUri.isNullOrBlank()) AsyncImage(song.coverUri, song.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                            else Icon(Icons.Default.MusicNote, null, modifier = Modifier.size(80.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }
-                Row(Modifier.fillMaxWidth().padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(song.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text("${song.artist} · ${song.album}", style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    IconButton(onClick = { onToggleFavorite(song.id) }) { Icon(if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder, if (isFavorite) "取消喜欢" else "加入我喜欢", tint = MaterialTheme.colorScheme.primary) }
+                if (!lyricsActive && !compact && lyricData.lines.isNotEmpty()) {
+                    CurrentLyricPreviewLine(lyricData.lines, coordinator, lyricData.offsetMs) { lyricsActive = true }
                 }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(state.actualQuality ?: if (song.localUri != null) "本地播放" else state.requestedQuality?.let { "请求音质 · ${Quality.fromValue(it).label}" } ?: "在线音乐",
-                        modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    TextButton(onClick = { addToLibrary(song) }, enabled = !inLibrary) {
-                        Icon(if (inLibrary) Icons.Default.Check else Icons.Default.Add, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp)); Text(if (inLibrary) "已在曲库" else "加入曲库")
+                if (immersiveLyrics) {
+                    Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(song.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (song.artist.isNotBlank()) {
+                                Text(song.artist, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        IconButton(onClick = { onToggleFavorite(song.id) }) { Icon(if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder, if (isFavorite) "取消喜欢" else "加入我喜欢", tint = MaterialTheme.colorScheme.primary) }
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth().padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(song.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            val subtitle = listOf(song.artist, song.album).filter { it.isNotBlank() }.joinToString(" · ")
+                            if (subtitle.isNotEmpty()) {
+                                Text(subtitle, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        IconButton(onClick = { onToggleFavorite(song.id) }) { Icon(if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder, if (isFavorite) "取消喜欢" else "加入我喜欢", tint = MaterialTheme.colorScheme.primary) }
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        val baseQuality = state.actualQuality ?: if (song.localUri != null) "本地播放" else state.requestedQuality?.let { "请求音质 · ${Quality.fromValue(it).label}" } ?: "在线音乐"
+                        val speedSuffix = if (kotlin.math.abs(playbackSpeed - 1.0f) >= 0.01f) {
+                            " · ${"%.2f".format(java.util.Locale.US, playbackSpeed).trimEnd('0').trimEnd('.')}x"
+                        } else ""
+                        Text(baseQuality + speedSuffix,
+                            modifier = Modifier.weight(1f).clickable { showEffects = true }, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        TextButton(onClick = { addToLibrary(song) }, enabled = !inLibrary) {
+                            Icon(if (inLibrary) Icons.Default.Check else Icons.Default.Add, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp)); Text(if (inLibrary) "已在曲库" else "加入曲库")
+                        }
                     }
                 }
                 lyricData.warning?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -229,11 +356,13 @@ fun PlayerScreen(
             }
         }
     }
+    }
     if (candidates.isNotEmpty()) VersionChoiceDialog(song, candidates, coordinator::confirmVersion, coordinator::dismissVersionCandidates, state.message)
     if (showQueue) QueueBottomSheet(queue, index, coordinator::playQueueItemFromUi, coordinator::removeQueueItem, onClearQueue,
-        { showQueue = false }, coordinator::moveQueueItem, coordinator::undoClearQueue, remember(queueEntries) { queueEntries.map { it.id } }, coordinator::reorderQueue)
+        { showQueue = false }, coordinator::moveQueueItem, coordinator::undoClearQueue, remember(queueEntries) { queueEntries.map { it.id } }, coordinator::reorderQueue, isPlaying = playing)
     weightTrack?.let { target -> ShuffleWeightDialog(target) { weightTrack = null } }
-    if (showTimer) SleepTimerDialog(sleep, coordinator.stopAfterCurrentTrack, coordinator::setSleepTimer, { coordinator.cancelSleepTimer(); coordinator.stopAfterCurrentTrack = true }, coordinator::cancelSleepTimer, { showTimer = false })
+    if (showTimer) SleepTimerDialog(sleep, coordinator.stopAfterCurrentTrack, coordinator::setSleepTimer, { coordinator.cancelSleepTimer(); coordinator.stopAfterCurrentTrack = true }, coordinator::cancelSleepTimer, { showTimer = false }, onExtendMinutes = coordinator::extendSleepTimer)
+    if (showEffects) AudioEffectsSheet(coordinator) { showEffects = false }
     if (showQuality) PlaybackQualityDialog(song, app.sourceManager, state.requestedQuality ?: defaultQuality.value,
         state.actualQuality, { showQuality = false }) { quality, saveDefault ->
         scope.launch {
@@ -248,11 +377,40 @@ fun PlayerScreen(
             Slider(lyricSize.toFloat(), { lyricSize = it.toInt() },
                 onValueChangeFinished = { scope.launch { app.userPreferences.setLyricFontSize(lyricSize) } }, valueRange = 14f..28f, steps = 13)
             Row(verticalAlignment = Alignment.CenterVertically) { Text(stringResource(com.pickaudio.R.string.ui_playerscreen_017), Modifier.weight(1f)); Switch(translation, { scope.launch { app.userPreferences.setShowLyricTranslation(it) } }) }
+            Row(verticalAlignment = Alignment.CenterVertically) { Text("显示罗马音", Modifier.weight(1f)); Switch(showRomaji, { scope.launch { app.userPreferences.setShowLyricRomaji(it) } }) }
         }
     }, confirmButton = { TextButton(onClick = { showLyricOptions = false }) { Text(stringResource(com.pickaudio.R.string.action_done)) } })
     playlistTracks?.let { PlaylistPickerDialog(it, app.playlistRepository, { playlistTracks = null }, { result -> scope.launch { snack.showSnackbar(result) } }) }
     downloadTracks?.let { DownloadQualityDialog(it, app.downloadCoordinator, app.sourceManager, app.userPreferences, { downloadTracks = null }, onOpenSource,
         { result -> scope.launch { snack.showSnackbar(result.summary) } }) }
+}
+
+@Composable
+private fun CurrentLyricPreviewLine(
+    lyrics: List<LyricLine>,
+    coordinator: PlaybackCoordinator,
+    offsetMs: Long,
+    onClick: () -> Unit
+) {
+    val position by coordinator.currentPositionMs.collectAsStateWithLifecycle()
+    val activeIndex = remember(position, offsetMs, lyrics) {
+        LyricParser.findActiveIndex(lyrics, position, offsetMs)
+    }
+    val text = lyrics.getOrNull(activeIndex)?.text?.takeIf { it.isNotBlank() } ?: return
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.primary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        textAlign = TextAlign.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 12.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+    )
 }
 
 @Composable

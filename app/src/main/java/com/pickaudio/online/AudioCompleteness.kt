@@ -10,7 +10,8 @@ object AudioCompleteness {
             when (platform) {
                 "tx" -> metadata.get("interval")?.asLong
                     ?.takeIf { it > 0 && it <= Long.MAX_VALUE / 1000 }?.times(1000)
-                "wy" -> metadata.get("dt")?.asLong?.takeIf { it > 0 }
+                "wy" -> (metadata.get("dt")?.asLong?.takeIf { it > 0 }
+                    ?: metadata.get("duration")?.asLong?.takeIf { it > 0 })
                 else -> null
             }
         }.getOrNull()

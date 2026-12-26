@@ -9,9 +9,13 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.*
@@ -144,52 +148,69 @@ fun MainApp(app: PickAudioApplication, searchStateManager: SearchStateManager = 
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             snackbarHost = { SnackbarHost(mainSnackbar) },
             bottomBar = {
-                Column {
-                    // Mini player floating above bottom bar
-                    if (currentTrack != null && !showFullPlayer) {
-                        ConnectedMiniPlayer(coordinator, onClick = { showFullPlayer = true })
-                    }
+                val showBottomBar = activeRoute in setOf(Screen.Library.route, Screen.Playlists.route, Screen.Search.route)
+                if (showBottomBar) {
+                    Column {
+                        // Mini player floating above bottom bar
+                        AnimatedVisibility(
+                            visible = currentTrack != null && !showFullPlayer,
+                            enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+                            exit = slideOutVertically(targetOffsetY = { it }) + fadeOut()
+                        ) {
+                            ConnectedMiniPlayer(coordinator, onClick = { showFullPlayer = true })
+                        }
 
-                    NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 0.dp) {
-                        NavigationBarItem(
-                            selected = activeRoute == Screen.Library.route,
-                            onClick = {
-                                currentRoute = Screen.Library.route
-                                navController.navigate(Screen.Library.route) {
-                                    popUpTo(Screen.Library.route) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
-                            },
-                            icon = { Icon(Icons.Default.LibraryMusic, contentDescription = stringResource(com.pickaudio.R.string.ui_mainactivity_001)) },
-                            label = { Text(stringResource(com.pickaudio.R.string.ui_mainactivity_001)) }
-                        )
-                        NavigationBarItem(
-                            selected = activeRoute == Screen.Playlists.route || activeRoute == Screen.PlaylistDetail.route,
-                            onClick = {
-                                currentRoute = Screen.Playlists.route
-                                navController.navigate(Screen.Playlists.route) {
-                                    popUpTo(Screen.Library.route) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
-                            },
-                            icon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = stringResource(com.pickaudio.R.string.ui_mainactivity_002)) },
-                            label = { Text(stringResource(com.pickaudio.R.string.ui_mainactivity_002)) }
-                        )
-                        NavigationBarItem(
-                            selected = activeRoute == Screen.Search.route,
-                            onClick = {
-                                currentRoute = Screen.Search.route
-                                navController.navigate(Screen.Search.route) {
-                                    popUpTo(Screen.Library.route) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
-                            },
-                            icon = { Icon(Icons.Default.Search, contentDescription = stringResource(com.pickaudio.R.string.ui_mainactivity_003)) },
-                            label = { Text(stringResource(com.pickaudio.R.string.ui_mainactivity_003)) }
-                        )
+                        NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 0.dp) {
+                            NavigationBarItem(
+                                selected = activeRoute == Screen.Library.route,
+                                onClick = {
+                                    currentRoute = Screen.Library.route
+                                    navController.navigate(Screen.Library.route) {
+                                        popUpTo(Screen.Library.route) { saveState = true }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
+                                },
+                                icon = { Icon(Icons.Default.LibraryMusic, contentDescription = stringResource(com.pickaudio.R.string.ui_mainactivity_001)) },
+                                label = { Text(stringResource(com.pickaudio.R.string.ui_mainactivity_001)) }
+                            )
+                            NavigationBarItem(
+                                selected = activeRoute == Screen.Playlists.route || activeRoute == Screen.PlaylistDetail.route,
+                                onClick = {
+                                    currentRoute = Screen.Playlists.route
+                                    navController.navigate(Screen.Playlists.route) {
+                                        popUpTo(Screen.Library.route) { saveState = true }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
+                                },
+                                icon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = stringResource(com.pickaudio.R.string.ui_mainactivity_002)) },
+                                label = { Text(stringResource(com.pickaudio.R.string.ui_mainactivity_002)) }
+                            )
+                            NavigationBarItem(
+                                selected = activeRoute == Screen.Search.route,
+                                onClick = {
+                                    currentRoute = Screen.Search.route
+                                    navController.navigate(Screen.Search.route) {
+                                        popUpTo(Screen.Library.route) { saveState = true }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
+                                },
+                                icon = { Icon(Icons.Default.Search, contentDescription = stringResource(com.pickaudio.R.string.ui_mainactivity_003)) },
+                                label = { Text(stringResource(com.pickaudio.R.string.ui_mainactivity_003)) }
+                            )
+                        }
+                    }
+                } else {
+                    AnimatedVisibility(
+                        visible = currentTrack != null && !showFullPlayer,
+                        enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+                        exit = slideOutVertically(targetOffsetY = { it }) + fadeOut()
+                    ) {
+                        Box(modifier = Modifier.navigationBarsPadding()) {
+                            ConnectedMiniPlayer(coordinator, onClick = { showFullPlayer = true })
+                        }
                     }
                 }
             },
@@ -201,6 +222,7 @@ fun MainApp(app: PickAudioApplication, searchStateManager: SearchStateManager = 
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding)
             ) {
                 composable(Screen.Library.route) {
                     LibraryScreen(
@@ -218,7 +240,13 @@ fun MainApp(app: PickAudioApplication, searchStateManager: SearchStateManager = 
                             navController.navigate(Screen.Settings.route)
                         },
                         onNavigateToSource = { navController.navigate(Screen.SourceManager.route) },
-                        onNavigateToSearch = { navController.navigate(Screen.Search.route) { launchSingleTop = true } }
+                        onNavigateToSearch = {
+                            navController.navigate(Screen.Search.route) {
+                                popUpTo(Screen.Library.route) { saveState = true }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
+                        }
                     )
                 }
 

@@ -79,20 +79,25 @@ class QqCacheRejectionTest {
         }
     }
 
-    @Test fun aFreshRevisionStoreRetainsTheCommittedGenerationAndIgnoresOldCallbacks() {
+    @Test fun aFreshRevisionStoreRetainsTheCommittedGenerationPerKeyAndIgnoresOldCallbacks() {
         val name = "qq-cache-revision-test-${System.nanoTime()}"
         val preferences = context.getSharedPreferences(name, Context.MODE_PRIVATE)
-        val base = audioCacheKey("https://example.com/audio", "tx", "song", "128k", "fixture", null)
+        val baseA = audioCacheKey("https://example.com/audio-a", "tx", "song-a", "128k", "fixture", null)
+        val baseB = audioCacheKey("https://example.com/audio-b", "tx", "song-b", "128k", "fixture", null)
         try {
-            val original = QqAudioCacheRevision(preferences).key(base)
-            QqAudioCacheRevision(preferences).reject(original)
-            val recovered = QqAudioCacheRevision(context.getSharedPreferences(name, Context.MODE_PRIVATE)).key(base)
-            assertNotEquals(original, recovered)
-            assertEquals(1L, preferences.getLong("revision", 0))
-            QqAudioCacheRevision(preferences).reject(original)
-            assertEquals(recovered, QqAudioCacheRevision(preferences).key(base))
-            QqAudioCacheRevision(preferences).reject(recovered)
-            assertNotEquals(recovered, QqAudioCacheRevision(preferences).key(base))
+            val originalA = QqAudioCacheRevision(preferences).key(baseA)
+            val originalB = QqAudioCacheRevision(preferences).key(baseB)
+            QqAudioCacheRevision(preferences).reject(originalA)
+            val freshStore = QqAudioCacheRevision(context.getSharedPreferences(name, Context.MODE_PRIVATE))
+            val recoveredA = freshStore.key(baseA)
+            assertNotEquals(originalA, recoveredA)
+            assertEquals(originalB, freshStore.key(baseB))
+            assertEquals(1, preferences.all.size)
+            QqAudioCacheRevision(preferences).reject(originalA)
+            assertEquals(recoveredA, QqAudioCacheRevision(preferences).key(baseA))
+            QqAudioCacheRevision(preferences).reject(recoveredA)
+            assertNotEquals(recoveredA, QqAudioCacheRevision(preferences).key(baseA))
+            assertEquals(originalB, QqAudioCacheRevision(preferences).key(baseB))
             assertEquals(1, preferences.all.size)
         } finally { context.deleteSharedPreferences(name) }
     }

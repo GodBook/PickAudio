@@ -8,6 +8,7 @@ class AudioCompletenessTest {
     @Test fun catalogueDurationSurvivesAnOlderDownloadOverwritingTheTrackDuration() {
         assertEquals(226_000L, AudioCompleteness.expectedDurationMs("tx", """{"interval":226}""", 113_000))
         assertEquals(226_000L, AudioCompleteness.expectedDurationMs("wy", """{"dt":226000}""", 113_000))
+        assertEquals(226_000L, AudioCompleteness.expectedDurationMs("wy", """{"duration":226000}""", 113_000))
         for (metadata in listOf("{}", "invalid", "null", """{"interval":null}""", """{"interval":-1}""",
                 """{"interval":9223372036854775807}""")) {
             assertEquals(226_000L, AudioCompleteness.expectedDurationMs("tx", metadata, 226_000))

@@ -21,10 +21,12 @@ internal suspend fun resolveAudioCacheKey(client: OkHttpClient, resource: LxSour
     platform: String, songId: String, quality: String, context: Context? = null): String {
     suspend fun validatedKey(url: String, etag: String?): String {
         val baseKey = audioCacheKey(url, platform, songId, quality, resource.sourceIdentity, etag)
-        val key = if (platform == "tx") AudioCacheManager.withQqRevision(
-            requireNotNull(context) { "QQ cache resolution requires an application context" }, baseKey) else baseKey
+        val key = if (platform in setOf("tx", "wy") && context != null) AudioCacheManager.withQqRevision(context, baseKey) else baseKey
         AudioCacheManager.registerValidator(key, etag)
         return key
+    }
+    if (resource.preVerified) {
+        return validatedKey(resource.finalUrl ?: resource.url, resource.etag)
     }
     var url = resource.url
     var etag: String? = null

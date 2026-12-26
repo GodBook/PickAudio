@@ -187,10 +187,18 @@ static JSValue js_lx_send(JSContext *ctx, JSValueConst this_val, int argc, JSVal
 static JSValue js_lx_request(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     RuntimeUserData *ud = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
     JNIEnv *env = ud ? get_jni_env(ud->jvm) : NULL;
-    if (!env || !ud->host_callback_global || argc < 3) return JS_UNDEFINED;
-    if (!JS_IsFunction(ctx, argv[2])) return JS_ThrowTypeError(ctx, "lx.request requires a callback");
-    JSValue json = JS_JSONStringify(ctx, argv[1], JS_UNDEFINED, JS_UNDEFINED);
+    if (!env || !ud->host_callback_global || argc < 2) return JS_UNDEFINED;
+    JSValueConst options_arg = (argc >= 3) ? argv[1] : JS_UNDEFINED;
+    JSValueConst callback_arg = (argc >= 3) ? argv[2] : argv[1];
+    if (!JS_IsFunction(ctx, callback_arg)) return JS_ThrowTypeError(ctx, "lx.request requires a callback");
+    JSValue json = (JS_IsUndefined(options_arg) || JS_IsNull(options_arg))
+        ? JS_NewString(ctx, "{}")
+        : JS_JSONStringify(ctx, options_arg, JS_UNDEFINED, JS_UNDEFINED);
     if (JS_IsException(json)) return json;
+    if (JS_IsUndefined(json)) {
+        JS_FreeValue(ctx, json);
+        json = JS_NewString(ctx, "{}");
+    }
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue callbacks = JS_GetPropertyStr(ctx, global, "__lx_callbacks");
     if (!JS_IsObject(callbacks)) {
@@ -201,7 +209,7 @@ static JSValue js_lx_request(JSContext *ctx, JSValueConst this_val, int argc, JS
     int64_t req_id = ++ud->next_req_id;
     char key[32];
     snprintf(key, sizeof(key), "%lld", (long long)req_id);
-    int stored = JS_SetPropertyStr(ctx, callbacks, key, JS_DupValue(ctx, argv[2]));
+    int stored = JS_SetPropertyStr(ctx, callbacks, key, JS_DupValue(ctx, callback_arg));
     jstring url = java_js_value(ctx, env, argv[0]);
     jstring options = java_js_value(ctx, env, json);
     jclass clazz = (*env)->GetObjectClass(env, ud->host_callback_global);
@@ -210,13 +218,23 @@ static JSValue js_lx_request(JSContext *ctx, JSValueConst this_val, int argc, JS
         (*env)->CallVoidMethod(env, ud->host_callback_global, method, (jlong)req_id, url, options);
     int failed = host_failed(ctx, env);
     if (failed || stored < 0) delete_callback(ctx, callbacks, key);
+    JSValue cancel_fn = JS_UNDEFINED;
+    if (!failed && stored >= 0) {
+        JSValue make_cancel = JS_GetPropertyStr(ctx, global, "__lx_make_cancel");
+        if (JS_IsFunction(ctx, make_cancel)) {
+            JSValue key_val = JS_NewString(ctx, key);
+            cancel_fn = JS_Call(ctx, make_cancel, JS_UNDEFINED, 1, &key_val);
+            JS_FreeValue(ctx, key_val);
+        }
+        JS_FreeValue(ctx, make_cancel);
+    }
     if (url) (*env)->DeleteLocalRef(env, url);
     if (options) (*env)->DeleteLocalRef(env, options);
     if (clazz) (*env)->DeleteLocalRef(env, clazz);
     JS_FreeValue(ctx, callbacks);
     JS_FreeValue(ctx, global);
     JS_FreeValue(ctx, json);
-    return failed || stored < 0 ? JS_EXCEPTION : JS_UNDEFINED;
+    return failed || stored < 0 ? JS_EXCEPTION : cancel_fn;
 }
 static JSValue js_host_md5(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     RuntimeUserData *ud = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
@@ -335,8 +353,9 @@ Java_com_pickaudio_source_QuickJsNativeBridge_nativeCreateRuntime(JNIEnv *env, j
     JS_SetInterruptHandler(rt, js_interrupt_handler, ud);
     JS_SetHostPromiseRejectionTracker(rt, promise_rejected, ud);
 
-    // 64MB memory limit as specified in design doc
+    // 64MB memory limit and bounded stack size for worker threads
     JS_SetMemoryLimit(rt, (size_t)64 * 1024 * 1024);
+    JS_SetMaxStackSize(rt, (size_t)128 * 1024);
 
     return (jlong)rt;
 }
@@ -407,6 +426,7 @@ Java_com_pickaudio_source_QuickJsNativeBridge_nativeRegisterHostBridge(JNIEnv *e
     JS_SetPropertyStr(ctx, event_names, "updateAlert", JS_NewString(ctx, "updateAlert"));
     JS_SetPropertyStr(ctx, lx, "EVENT_NAMES", event_names);
 
+    JS_SetPropertyStr(ctx, global_obj, "__host_lx_send", JS_NewCFunction(ctx, js_lx_send, "send", 2));
     JS_SetPropertyStr(ctx, lx, "send", JS_NewCFunction(ctx, js_lx_send, "send", 2));
     JS_SetPropertyStr(ctx, lx, "request", JS_NewCFunction(ctx, js_lx_request, "request", 3));
 
@@ -418,10 +438,55 @@ Java_com_pickaudio_source_QuickJsNativeBridge_nativeRegisterHostBridge(JNIEnv *e
     JSValue callbacks = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, global_obj, "__lx_callbacks", callbacks);
 
-    // Inject support library JS for lx.on, lx.utils, etc.
+    // Inject support library JS for lx.on, lx.send Promise wrapper, base64, lx.utils, etc.
     const char *bootstrap_js = 
         "globalThis.global = globalThis;\n"
         "globalThis.__lx_handlers = {};\n"
+        "globalThis.__lx_make_cancel = function(key) {\n"
+        "    return function() { delete globalThis.__lx_callbacks[key]; };\n"
+        "};\n"
+        "if (typeof globalThis.btoa !== 'function') {\n"
+        "    var __b64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\n"
+        "    globalThis.btoa = function(input) {\n"
+        "        var str = String(input);\n"
+        "        var out = '';\n"
+        "        for (var i = 0; i < str.length; i += 3) {\n"
+        "            var a = str.charCodeAt(i);\n"
+        "            var b = i + 1 < str.length ? str.charCodeAt(i + 1) : NaN;\n"
+        "            var c = i + 2 < str.length ? str.charCodeAt(i + 2) : NaN;\n"
+        "            if (a > 255 || (!isNaN(b) && b > 255) || (!isNaN(c) && c > 255)) {\n"
+        "                throw new TypeError('InvalidCharacterError');\n"
+        "            }\n"
+        "            var n = (a << 16) | ((isNaN(b) ? 0 : b) << 8) | (isNaN(c) ? 0 : c);\n"
+        "            out += __b64[(n >> 18) & 63];\n"
+        "            out += __b64[(n >> 12) & 63];\n"
+        "            out += isNaN(b) ? '=' : __b64[(n >> 6) & 63];\n"
+        "            out += isNaN(c) ? '=' : __b64[n & 63];\n"
+        "        }\n"
+        "        return out;\n"
+        "    };\n"
+        "}\n"
+        "if (typeof globalThis.atob !== 'function') {\n"
+        "    var __b64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\n"
+        "    globalThis.atob = function(input) {\n"
+        "        var str = String(input).replace(/[\\t\\n\\f\\r ]+/g, '');\n"
+        "        if (str.length % 4 === 1) throw new TypeError('InvalidCharacterError');\n"
+        "        var out = '';\n"
+        "        var bc = 0, bs = 0, buffer, idx = 0;\n"
+        "        for (; (buffer = str.charAt(idx++)); ) {\n"
+        "            if (buffer === '=') break;\n"
+        "            buffer = __b64.indexOf(buffer);\n"
+        "            if (buffer === -1) throw new TypeError('InvalidCharacterError');\n"
+        "            bs = bc % 4 ? bs * 64 + buffer : buffer;\n"
+        "            if (bc++ % 4) out += String.fromCharCode(255 & (bs >> ((-2 * bc) & 6)));\n"
+        "        }\n"
+        "        return out;\n"
+        "    };\n"
+        "}\n"
+        "globalThis.lx.send = function(event_name, data) {\n"
+        "    try { return Promise.resolve(globalThis.__host_lx_send(event_name, data)); }\n"
+        "    catch (e) { return Promise.reject(e); }\n"
+        "};\n"
         "globalThis.lx.on = function(event_name, handler) {\n"
         "    globalThis.__lx_handlers[event_name] = handler;\n"
         "};\n"
@@ -556,23 +621,27 @@ Java_com_pickaudio_source_QuickJsNativeBridge_nativeResolveLxRequestCallback(JNI
         // Remove the property before invoking it, including the exception path.
         delete_callback(ctx, callbacks, key);
         Utf8Text text = java_utf8(env, data_json);
-        JSValue args[2] = { JS_UNDEFINED, JS_UNDEFINED };
+        JSValue args[3] = { JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED };
         if (is_err) {
             args[0] = JS_NewError(ctx);
             JS_SetPropertyStr(ctx, args[0], "message", text.data ? JS_NewStringLen(ctx, text.data, text.length) : JS_NewString(ctx, "Request error"));
         } else {
             args[0] = JS_NULL;
             args[1] = text.data ? JS_ParseJSON(ctx, text.data, text.length, "<json>") : JS_NULL;
+            if (!JS_IsException(args[1]) && JS_IsObject(args[1])) {
+                args[2] = JS_GetPropertyStr(ctx, args[1], "body");
+            }
         }
         free(text.data);
         if (JS_IsException(args[1])) throw_js_exception(ctx, env);
         else if (!(*env)->ExceptionCheck(env)) {
-            JSValue result = JS_Call(ctx, callback, JS_UNDEFINED, 2, args);
+            JSValue result = JS_Call(ctx, callback, JS_UNDEFINED, 3, args);
             if (JS_IsException(result)) throw_js_exception(ctx, env);
             JS_FreeValue(ctx, result);
         }
         JS_FreeValue(ctx, args[0]);
         JS_FreeValue(ctx, args[1]);
+        JS_FreeValue(ctx, args[2]);
     }
     JS_FreeValue(ctx, callback);
     JS_FreeValue(ctx, callbacks);
@@ -583,7 +652,9 @@ JNIEXPORT void JNICALL
 Java_com_pickaudio_source_QuickJsNativeBridge_nativeDestroyContext(JNIEnv *env, jobject thiz, jlong ctx_ptr) {
     JSContext *ctx = (JSContext *)ctx_ptr;
     if (ctx) {
-        RuntimeUserData *ud = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+        JSRuntime *rt = JS_GetRuntime(ctx);
+        JS_UpdateStackTop(rt);
+        RuntimeUserData *ud = JS_GetRuntimeOpaque(rt);
         if (ud && ud->rejection_ctx == ctx) clear_rejection(ud);
         JS_FreeContext(ctx);
     }
@@ -603,8 +674,10 @@ JNIEXPORT void JNICALL
 Java_com_pickaudio_source_QuickJsNativeBridge_nativeDestroyRuntime(JNIEnv *env, jobject thiz, jlong rt_ptr) {
     JSRuntime *rt = (JSRuntime *)rt_ptr;
     if (rt) {
+        JS_UpdateStackTop(rt);
         RuntimeUserData *ud = (RuntimeUserData *)JS_GetRuntimeOpaque(rt);
         if (ud) {
+            clear_rejection(ud);
             if (ud->host_callback_global) {
                 (*env)->DeleteGlobalRef(env, ud->host_callback_global);
             }

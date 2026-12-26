@@ -3,7 +3,8 @@ package com.pickaudio.ui.components
 import androidx.compose.ui.res.stringResource
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -12,12 +13,13 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -33,11 +35,25 @@ import com.pickaudio.playback.PlaybackCoordinator
 fun ConnectedMiniPlayer(coordinator: PlaybackCoordinator, onClick: () -> Unit) {
     val track by coordinator.currentTrack.collectAsStateWithLifecycle()
     val playing by coordinator.playRequested.collectAsStateWithLifecycle()
-    val progress by coordinator.currentPositionMs.collectAsStateWithLifecycle()
     val duration by coordinator.durationMs.collectAsStateWithLifecycle()
     val state by coordinator.uiState.collectAsStateWithLifecycle()
-    MiniPlayer(track, playing, progress, duration, coordinator::playOrPause, coordinator::next, onClick,
-        playbackState = state)
+    MiniPlayer(track, playing, 0L, duration, coordinator::playOrPause, coordinator::next, onClick,
+        playbackState = state, progressBar = { MiniPlayerProgressBar(coordinator, duration) },
+        onPreviousClick = coordinator::previous)
+}
+
+@Composable
+private fun MiniPlayerProgressBar(coordinator: PlaybackCoordinator, durationMs: Long) {
+    val progressMs by coordinator.currentPositionMs.collectAsStateWithLifecycle()
+    val fraction = if (durationMs > 0) (progressMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+    LinearProgressIndicator(
+        progress = { fraction },
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(2.5.dp),
+        color = MaterialTheme.colorScheme.primary,
+        trackColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+    )
 }
 
 @Composable
@@ -50,17 +66,55 @@ fun MiniPlayer(
     onNextClick: () -> Unit,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    playbackState: PlaybackUiState = PlaybackUiState()
+    playbackState: PlaybackUiState = PlaybackUiState(),
+    progressBar: (@Composable () -> Unit)? = null,
+    onPreviousClick: (() -> Unit)? = null
 ) {
     if (currentTrack == null) return
 
     val progressFraction = if (durationMs > 0) (progressMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+    val density = LocalDensity.current
+    val horizontalThreshold = with(density) { 56.dp.toPx() }
+    val verticalThreshold = with(density) { 44.dp.toPx() }
+    var dragX by remember { mutableFloatStateOf(0f) }
+    var dragY by remember { mutableFloatStateOf(0f) }
 
     Surface(
+        onClick = onClick,
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 6.dp)
-            .clickable { onClick() },
+            .pointerInput(currentTrack.id) {
+                detectHorizontalDragGestures(
+                    onDragStart = { dragX = 0f },
+                    onDragEnd = {
+                        when {
+                            dragX < -horizontalThreshold -> onNextClick()
+                            dragX > horizontalThreshold -> onPreviousClick?.invoke()
+                        }
+                        dragX = 0f
+                    },
+                    onDragCancel = { dragX = 0f }
+                ) { change, amount ->
+                    change.consume()
+                    dragX += amount
+                }
+            }
+            .pointerInput(currentTrack.id) {
+                detectVerticalDragGestures(
+                    onDragStart = { dragY = 0f },
+                    onDragEnd = {
+                        if (dragY < -verticalThreshold) onClick()
+                        dragY = 0f
+                    },
+                    onDragCancel = { dragY = 0f }
+                ) { change, amount ->
+                    if (amount < 0f || dragY < 0f) {
+                        change.consume()
+                        dragY += amount
+                    }
+                }
+            },
         shape = RoundedCornerShape(14.dp),
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
@@ -148,14 +202,18 @@ fun MiniPlayer(
             }
 
             // Progress indicator bar
-            LinearProgressIndicator(
-                progress = { progressFraction },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.5.dp),
-                color = MaterialTheme.colorScheme.primary,
-                trackColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-            )
+            if (progressBar != null) {
+                progressBar()
+            } else {
+                LinearProgressIndicator(
+                    progress = { progressFraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.5.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                )
+            }
         }
     }
 }

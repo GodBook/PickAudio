@@ -21,7 +21,8 @@ fun QueueBottomSheet(
     onRemoveItem: (Int) -> Unit, onClearQueue: () -> Unit, onDismiss: () -> Unit,
     onMove: (Int, Int) -> Unit = { _, _ -> }, onUndoClear: () -> Unit = {},
     entryIds: List<Long> = emptyList(),
-    onReorder: ((List<Long>, List<Long>) -> Boolean)? = null
+    onReorder: ((List<Long>, List<Long>) -> Boolean)? = null,
+    isPlaying: Boolean = false
 ) {
     val state = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -42,7 +43,10 @@ fun QueueBottomSheet(
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 16.dp)) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("播放队列 · ${queue.size} 首", style = MaterialTheme.typography.titleMedium)
+                Text("播放队列 · ${queue.size} 首", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                if (currentIndex in queue.indices) {
+                    TextButton(onClick = { scope.launch { state.animateScrollToItem(currentIndex) } }) { Text("定位当前") }
+                }
                 TextButton(onClick = onClearQueue, enabled = queue.isNotEmpty()) { Text(stringResource(com.pickaudio.R.string.ui_queuebottomsheet_001)) }
             }
             SnackbarHost(snackbar)
@@ -50,9 +54,11 @@ fun QueueBottomSheet(
                 TextButton(onClick = onUndoClear) { Text(stringResource(com.pickaudio.R.string.ui_queuebottomsheet_002)) }
             } else LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp), state = state) {
                 itemsIndexed(shown, key = { _, entry -> entry.first.toString() }) { index, (id, track) ->
-                    MusicTrackRow(track, isCurrent = if (currentId == null) index == currentIndex else id == currentId,
-                        onClick = { entryIds.indexOf(id).takeIf { it >= 0 }?.let(onTrackClick) },
-                        actions = listOf(TrackMenuAction("移出队列") { entryIds.indexOf(id).takeIf { it >= 0 }?.let(onRemoveItem) }),
+                    val isCurrent = if (currentId == null) index == currentIndex else id == currentId
+                    val resolvedIndex = if (entryIds.isEmpty()) index else entryIds.indexOf(id)
+                    MusicTrackRow(track, isCurrent = isCurrent, isPlaying = isPlaying && isCurrent,
+                        onClick = { resolvedIndex.takeIf { it >= 0 }?.let(onTrackClick) },
+                        actions = listOf(TrackMenuAction("移出队列") { resolvedIndex.takeIf { it >= 0 }?.let(onRemoveItem) }),
                         trailing = { ReorderHandle(id.toString(), index, shown.size, state, { from, to ->
                             if (onReorder == null) onMove(from, to)
                             else {

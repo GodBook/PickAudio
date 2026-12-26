@@ -3,8 +3,13 @@ package com.pickaudio.ui.screens
 import androidx.compose.ui.res.stringResource
 
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -47,6 +52,14 @@ fun DownloadScreen(downloadCoordinator: DownloadCoordinator, onBack: () -> Unit,
     val page = loadedTasks?.takeIf { it.first == tab && it.second == pageLimit }
     val counts by remember(loadRetry) { downloadCoordinator.taskCounts.catch { emit(emptyMap()) } }.collectAsStateWithLifecycle(initialValue = emptyMap())
     val libraryIds by app.libraryRepository.libraryTrackIds.collectAsStateWithLifecycle(initialValue = emptyList())
+    val libraryIdSet = remember(libraryIds) { libraryIds.toSet() }
+    var notificationBannerDismissed by rememberSaveable { mutableStateOf(false) }
+    var hasNotificationPermission by remember {
+        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
+    }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        hasNotificationPermission = granted
+    }
     val wifiOnly by app.userPreferences.wifiOnlyDownload.collectAsStateWithLifecycle(initialValue = true)
     val repair by app.downloadRepairMonitor.state.collectAsStateWithLifecycle()
     val candidates by downloadCoordinator.versionCandidates.collectAsStateWithLifecycle()
@@ -82,7 +95,9 @@ fun DownloadScreen(downloadCoordinator: DownloadCoordinator, onBack: () -> Unit,
     fun track(task: DownloadTaskEntity) = Track(task.trackId, task.title, task.artist, task.album, task.durationMs,
         task.coverUri, localUri = task.targetUri, platform = task.platform, platformSongId = task.platformSongId, sourceType = if (task.status == "COMPLETED") "DOWNLOADED" else "")
     Scaffold(topBar = {
-        TopAppBar(title = { Text(stringResource(com.pickaudio.R.string.ui_libraryscreen_019)) }, navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(com.pickaudio.R.string.action_back)) } },
+        TopAppBar(title = { Text(stringResource(com.pickaudio.R.string.ui_libraryscreen_019)) },
+            colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+            navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(com.pickaudio.R.string.action_back)) } },
             actions = {
                 IconButton(onClick = { app.downloadRepairMonitor.request(force = true) }, enabled = !repair.checking) {
                     Icon(Icons.Default.Refresh, contentDescription = "检查下载完整性")
@@ -93,6 +108,19 @@ fun DownloadScreen(downloadCoordinator: DownloadCoordinator, onBack: () -> Unit,
         Column(Modifier.fillMaxSize().padding(padding)) {
             Text(if (wifiOnly) "仅在 Wi-Fi 下载 · 文件保存在 Music/PickAudio" else "允许移动网络下载 · 文件保存在 Music/PickAudio",
                 style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(16.dp))
+            if (!hasNotificationPermission && !notificationBannerDismissed) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 8.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("开启通知权限以在状态栏查看下载与播放进度", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }) { Text("去开启") }
+                        TextButton(onClick = { notificationBannerDismissed = true }) { Text("忽略") }
+                    }
+                }
+            }
             if (repair.checking) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text("正在自动检查已下载歌曲的完整性…", style = MaterialTheme.typography.bodySmall,
@@ -138,18 +166,18 @@ fun DownloadScreen(downloadCoordinator: DownloadCoordinator, onBack: () -> Unit,
                             }
                             if (task.status != "COMPLETED") {
                                 Text("${formatDownloadBytes(task.downloadedBytes)} / ${if (task.totalBytes > 0) formatDownloadBytes(task.totalBytes) else "大小待确定"}", style = MaterialTheme.typography.bodySmall)
-                                if (task.bytesPerSecond > 0 && task.status == "DOWNLOADING") Text("${formatDownloadBytes(task.bytesPerSecond)}/s${task.etaSeconds?.let { " · 约 ${it / 60} 分 ${it % 60} 秒" }.orEmpty()}", style = MaterialTheme.typography.bodySmall)
+                                if (task.bytesPerSecond > 0 && task.status == "DOWNLOADING") Text("${formatDownloadBytes(task.bytesPerSecond)}/s${task.etaSeconds?.let { if (it < 60) " · 约 $it 秒" else " · 约 ${it / 60} 分 ${it % 60} 秒" }.orEmpty()}", style = MaterialTheme.typography.bodySmall)
                                 task.errorMessage?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                             } else Text("Music/PickAudio · ${formatDownloadBytes(task.totalBytes)}", style = MaterialTheme.typography.bodySmall)
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 when (task.status) {
                                     "COMPLETED" -> {
                                         FilledTonalButton(onClick = { app.playbackCoordinator.addOrPlayTrack(track(task)) }) { Text(stringResource(com.pickaudio.R.string.action_play)) }
-                                        TextButton(enabled = task.trackId !in libraryIds, onClick = { scope.launch {
+                                        TextButton(enabled = task.trackId !in libraryIdSet, onClick = { scope.launch {
                                             try { app.libraryRepository.addTracks(listOf(track(task))); message("已加入曲库") }
                                             catch (e: kotlinx.coroutines.CancellationException) { throw e }
                                             catch (e: Exception) { message(e.message ?: "加入曲库失败") }
-                                        } }) { Text(if (task.trackId in libraryIds) "已在曲库" else "加入曲库") }
+                                        } }) { Text(if (task.trackId in libraryIdSet) "已在曲库" else "加入曲库") }
                                         TextButton(onClick = {
                                             try {
                                                 val uri = Uri.parse(task.targetUri ?: error("文件地址缺失"))
@@ -184,7 +212,7 @@ fun DownloadScreen(downloadCoordinator: DownloadCoordinator, onBack: () -> Unit,
             confirmButton = { TextButton(onClick = { control(ids, DownloadCommand.CANCEL); cancelIds = null }, enabled = !commandBusy) { Text(stringResource(com.pickaudio.R.string.ui_downloadscreen_002)) } },
             dismissButton = { TextButton(onClick = { cancelIds = null }) { Text(stringResource(com.pickaudio.R.string.ui_downloadscreen_008)) } })
     }
-    qualityTrack?.let { DownloadQualityDialog(listOf(it), downloadCoordinator, app.sourceManager, app.userPreferences, { qualityTrack = null }, onOpenSource) }
+    qualityTrack?.let { DownloadQualityDialog(listOf(it), downloadCoordinator, app.sourceManager, app.userPreferences, { qualityTrack = null }, onOpenSource, onQueued = { result -> scope.launch { snack.showSnackbar(result.summary) } }) }
     versionTask?.let { task ->
         VersionChoiceDialog(track(task), candidates[task.id].orEmpty(), { item -> scope.launch {
             try { downloadCoordinator.confirmVersion(task.id, item); versionTask = null }
