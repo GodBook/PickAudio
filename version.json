@@ -1,13 +1,13 @@
 {
-  "versionCode": 23,
-  "versionName": "1.6.0",
-  "changelog": "可通过歌曲的更多操作设置随机权重（1–100，默认 10）。多首不同歌曲不会连续随机到同一首。权重会保留到下次打开。正式版支持 Android 15 及以上。",
-  "downloadUrl": "https://github.com/GodBook/PickAudio/releases/download/v1.6.0/PickAudio-v1.6.0-release.apk",
-  "releasePageUrl": "https://github.com/GodBook/PickAudio/releases/tag/v1.6.0",
-  "apkSize": 8361245,
-  "sha256": "44f6a9e243e8eb7e0cde935572e0fdbb711b7899d072822f4c032ca4d9265af9",
-  "publishTime": "2026-12-23",
-  "signerSha256": "c8728b534a21f89310b8edddfccc1b1f2f1a77dac0104e53871f2e4ed9a8a5ea",
-  "previousSignerSha256": "1e564b554f48b6a69d80e6d76c704e8b16e9a600d2511205754839c729d4a281",
-  "requiresReinstallForOldSignature": true
+    "versionCode":  24,
+    "versionName":  "1.7.0",
+    "changelog":  "正式支持 Android 14 及以上；新增封面动态取色、手势切歌、沉浸歌词、通知栏收藏与模式按钮、0.5x-2.0x 倍速与硬件均衡器/低音增强、渐弱睡眠定时、逐字歌词/罗马音与内嵌歌词、可选下载标签封面写入与自动入库（默认关闭）、M3U8 与网易云/QQ 歌单导入导出及桌面播放小组件。沿用 v1.5.1/v1.5.2/v1.6.0 同一签名。",
+    "downloadUrl":  "https://github.com/GodBook/PickAudio/releases/download/v1.7.0/PickAudio-v1.7.0-release.apk",
+    "releasePageUrl":  "https://github.com/GodBook/PickAudio/releases/tag/v1.7.0",
+    "apkSize":  8542701,
+    "sha256":  "bc6dc721959b6c04761ec113c7e68a50827b4782f67bdbadb23e8c7f14e833d6",
+    "publishTime":  "2026-12-26",
+    "signerSha256":  "c8728b534a21f89310b8edddfccc1b1f2f1a77dac0104e53871f2e4ed9a8a5ea",
+    "previousSignerSha256":  "1e564b554f48b6a69d80e6d76c704e8b16e9a600d2511205754839c729d4a281",
+    "requiresReinstallForOldSignature":  true
 }
